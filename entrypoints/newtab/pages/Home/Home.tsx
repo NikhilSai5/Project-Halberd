@@ -238,11 +238,18 @@ export default function Home({
         greetingGroupRef.current.getBoundingClientRect();
     }
 
-    setExpandedGroupId((currentId) =>
-      currentId === groupId
-        ? null
-        : groupId
-    );
+    setExpandedGroupId((currentId) => {
+      const nextId =
+        currentId === groupId
+          ? null
+          : groupId;
+
+      if (nextId) {
+        setActiveGroupId(nextId);
+      }
+
+      return nextId;
+    });
   };
 
   /*

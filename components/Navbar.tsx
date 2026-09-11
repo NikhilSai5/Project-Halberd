@@ -93,7 +93,7 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
       {/* Bottom Navigation Dock - Bottom Center (Default) */}
       {isBottomCenter && (
         <div className="dock-shell fixed left-1/2 -translate-x-1/2 bottom-dock-inset z-50">
-          <div className="dock-meta dock-meta--left hidden sm:flex font-headline-page text-headline-page font-medium text-white">
+          <div className="dock-meta dock-meta--left hidden sm:flex font-headline-page text-headline-page font-medium text-white" style={{ fontSize: "32px", lineHeight: "40px" }}>
             Halberd
           </div>
           <nav className="dock-nav flex flex-row items-center justify-center" aria-label="Primary navigation">
