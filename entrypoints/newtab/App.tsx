@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import Home from './pages/Home/Home';
 import Pomodoro from './pages/Pomodoro/Pomodoro';
 import WeeklyGoal from './pages/WeeklyGoal/WeeklyGoal';
@@ -12,17 +12,86 @@ import HabitTracker from './pages/HabitTracker/HabitTracker';
 import Navbar from '@/components/Navbar';
 import PageTransition from '@/components/PageTransition';
 import FloatingCircle from '@/components/FloatingCircle';
-import { SettingsProvider, useSettings } from '@/lib/SettingsContext';
+import {
+  SettingsProvider,
+  useSettings,
+  type AppFontFamily,
+  type AppFontSize,
+} from '@/lib/SettingsContext';
 import { AuthProvider, useAuth } from '@/lib/AuthContext';
 import { AuthScreen, RegisterScreen } from './pages/Onboarding/Onboarding';
 import Onboarding from './pages/Onboarding/Onboarding';
 import { supabase } from '@/lib/supabase';
 import { userStorageKey } from '@/lib/userStorage';
-import defaultWallpaperFallback from '@/assets/default wallpapers/wallhaven-d6q21o.jpg';
+import defaultWallpaperOne from '@/assets/default wallpapers/wallhaven-d6q21o.jpg';
+import defaultWallpaperTwo from '@/assets/default wallpapers/wallhaven-l87z7l.jpg';
+import defaultWallpaperThree from '@/assets/default wallpapers/wallhaven-yqxzqx.jpg';
 import './style.css';
 
 type Page = "home" | "pomodoro" | "weekly-goal" | "focus" | "tools" | "settings" | "calendar" | "habit-tracker";
-type NavbarPosition = "bottom-center" | "left" | "right";
+
+const DEFAULT_WALLPAPERS: Record<string, string> = {
+  "default-d6q21o": defaultWallpaperOne,
+  "default-l87z7l": defaultWallpaperTwo,
+  "default-yqxzqx": defaultWallpaperThree,
+};
+
+function getFontFamilyStack(fontFamily: AppFontFamily): string {
+  switch (fontFamily) {
+    case "System":
+      return 'system-ui, -apple-system, "Segoe UI", sans-serif';
+    case "Serif":
+      return 'Georgia, "Times New Roman", serif';
+    case "Mono":
+      return 'ui-monospace, "Cascadia Code", Consolas, monospace';
+    case "Inter":
+    default:
+      return '"Inter", system-ui, sans-serif';
+  }
+}
+
+function getFontScale(fontSize: AppFontSize): string {
+  switch (fontSize) {
+    case "Small":
+      return "0.92";
+    case "Large":
+      return "1.08";
+    case "Medium":
+    default:
+      return "1";
+  }
+}
+
+function parseHexColor(hex: string): [number, number, number] {
+  const cleaned = hex.trim().replace(/^#/, "");
+  const normalized = cleaned.length === 3
+    ? cleaned.split("").map((c) => c + c).join("")
+    : cleaned;
+  if (!/^[0-9a-fA-F]{6}$/.test(normalized)) {
+    return [72, 101, 81]; // #486551 fallback
+  }
+  return [
+    parseInt(normalized.slice(0, 2), 16),
+    parseInt(normalized.slice(2, 4), 16),
+    parseInt(normalized.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const toLinear = (channel: number) => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function getContrastTextColor(rgb: [number, number, number]): string {
+  const bgLum = relativeLuminance(rgb);
+  const contrastWhite = (1.0 + 0.05) / (bgLum + 0.05);
+  const darkLum = relativeLuminance([26, 28, 27]);
+  const contrastDark = (bgLum + 0.05) / (darkLum + 0.05);
+  return contrastDark > contrastWhite ? "#1a1c1b" : "#ffffff";
+}
 
 function getIntervalMs(interval: string): number {
   switch (interval) {
@@ -43,6 +112,7 @@ function AppContent() {
 
   useEffect(() => {
     if (!user) {
+      document.documentElement.classList.remove("dark");
       setOnboarding(null);
       return;
     }
@@ -76,6 +146,15 @@ function AppContent() {
     return () => { cancelled = true; };
   }, [user]);
 
+  useEffect(() => {
+    const handleRestartOnboarding = () => {
+      document.documentElement.classList.remove("dark");
+      setOnboarding(true);
+    };
+    window.addEventListener("halberd-restart-onboarding", handleRestartOnboarding);
+    return () => window.removeEventListener("halberd-restart-onboarding", handleRestartOnboarding);
+  }, []);
+
   if (loading || (user && onboarding === null)) {
     return <div className="auth-loading"><span className="material-symbols-outlined">track_changes</span><span>Preparing your workspace...</span></div>;
   }
@@ -90,6 +169,9 @@ function AppContent() {
 
 function AuthenticatedApp() {
   const {
+    appearance,
+    navbarPosition,
+    liveWallpaper,
     showTodoListInHome,
     wallpapers,
     activeWallpaper,
@@ -101,7 +183,18 @@ function AuthenticatedApp() {
   } = useSettings();
   const [currentPage, setCurrentPage] = useState<Page>("home");
   const [focusTrigger, setFocusTrigger] = useState<"center_focus_strong" | "analytics">("analytics");
-  const [navbarPosition, setNavbarPosition] = useState<NavbarPosition>("bottom-center");
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (appearance.theme === "dark") {
+      root.classList.add("dark");
+    } else {
+      root.classList.remove("dark");
+    }
+    return () => {
+      root.classList.remove("dark");
+    };
+  }, [appearance.theme]);
 
   const handleNavClick = (icon: string) => {
     if (icon === "timer") {
@@ -146,13 +239,13 @@ function AuthenticatedApp() {
       case "focus":
         return <FocusMode />;
       case "tools":
-        return <Tools />;
+        return <Tools onClose={() => setCurrentPage("home")} />;
       case "settings":
-        return <Settings />;
+        return <Settings onClose={() => setCurrentPage("home")} />;
       case "calendar":
         return <Calendar />;
       case "habit-tracker":
-        return <HabitTracker />;
+        return <HabitTracker onClose={() => setCurrentPage("home")} />;
     }
   };
 
@@ -172,9 +265,11 @@ function AuthenticatedApp() {
   }, [slideshowSettings.enabled, slideshowSettings.interval, slideshowSettings.images.length]);
 
   // Determine current background image
-  let backgroundImage: string | null = defaultWallpaperFallback;
+  let backgroundImage: string | null = defaultWallpaperOne;
   if (slideshowSettings.enabled && slideshowSettings.images.length > 0) {
     backgroundImage = slideshowSettings.images[slideshowIndex] ?? null;
+  } else if (activeWallpaper && DEFAULT_WALLPAPERS[activeWallpaper]) {
+    backgroundImage = DEFAULT_WALLPAPERS[activeWallpaper]!;
   } else {
     const selectedWallpaper = wallpapers.find((wallpaper) => wallpaper.id === activeWallpaper);
     if (selectedWallpaper) {
@@ -188,14 +283,46 @@ function AuthenticatedApp() {
     backgroundPosition: 'center',
     backgroundRepeat: 'no-repeat',
   } : {};
+
+  const accentTokens = useMemo(() => {
+    const rgb = parseHexColor(appearance.accentColor);
+    const [r, g, b] = rgb;
+    const hex = `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+    const softAlpha = appearance.theme === "dark" ? 0.24 : 0.14;
+    const borderAlpha = appearance.theme === "dark" ? 0.56 : 0.45;
+    return {
+      accentPrimary: hex,
+      accentRgb: `${r}, ${g}, ${b}`,
+      accentPrimarySoft: `rgba(${r}, ${g}, ${b}, ${softAlpha})`,
+      accentPrimaryBorder: `rgba(${r}, ${g}, ${b}, ${borderAlpha})`,
+      accentOnPrimary: getContrastTextColor(rgb),
+    };
+  }, [appearance.accentColor, appearance.theme]);
+
   const effectsStyle = {
     "--wallpaper-blur": `${wallpaperBlur}px`,
     "--wallpaper-darkness": `${wallpaperDarkness / 100}`,
+    "--accent-primary": accentTokens.accentPrimary,
+    "--accent-rgb": accentTokens.accentRgb,
+    "--accent-primary-soft": accentTokens.accentPrimarySoft,
+    "--accent-primary-border": accentTokens.accentPrimaryBorder,
+    "--accent-on-primary": accentTokens.accentOnPrimary,
+    "--app-font-family": getFontFamilyStack(appearance.fontFamily),
+    "--app-font-scale": getFontScale(appearance.fontSize),
+    "--panel-blur": `${appearance.panelBlur}px`,
+    "--panel-opacity": `${appearance.panelOpacity / 100}`,
   } as React.CSSProperties;
 
   return (
-    <div className="app-shell" style={effectsStyle}>
+    <div
+      className="app-shell"
+      data-theme={appearance.theme}
+      data-nav-position={navbarPosition}
+      data-font-size={appearance.fontSize.toLowerCase()}
+      style={effectsStyle}
+    >
       <div className="wallpaper-image" style={backgroundStyle} aria-hidden="true" />
+      {liveWallpaper && <div className="wallpaper-live" aria-hidden="true" />}
       <div className="wallpaper-effects" aria-hidden="true" />
       <div className="app-shell-content">
         <Navbar activeItem={getActiveItem()} onNavClick={handleNavClick} position={navbarPosition} />

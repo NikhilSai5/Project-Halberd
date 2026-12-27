@@ -17,10 +17,15 @@
   "dependencies": {
     "@remotion/animated-emoji": "4.0.517",
     "@supabase/supabase-js": "^2.112.4",
+    "docx": "^9.21.0",
     "emoji-picker-react": "^4.19.1",
     "idb": "^8.0.3",
+    "jszip": "^3.10.2",
     "lucide-react": "^1.40.0",
+    "mammoth": "^1.13.1",
     "motion": "^13.2.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
   },

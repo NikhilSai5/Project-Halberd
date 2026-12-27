@@ -57,9 +57,12 @@ export async function loadNotificationSettings(): Promise<CalendarNotificationSe
 export async function saveNotificationSettings(
   settings: CalendarNotificationSettings,
 ): Promise<void> {
-  await browser.storage.local.set({ [SETTINGS_KEY]: normalizeSettings(settings) });
+  const normalized = normalizeSettings(settings);
+  await browser.storage.local.set({ [SETTINGS_KEY]: normalized });
   // Turning notifications off hides any currently displayed alert immediately.
-  await clearPendingNotification();
+  if (!normalized.enabled) {
+    await clearPendingNotification();
+  }
 }
 
 export function onNotificationSettingsChange(
@@ -131,7 +134,7 @@ export function onPendingNotificationChange(
     changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
     areaName?: string,
   ) => {
-    if ((!areaName || areaName === "local") && !(PENDING_KEY in changes)) return;
+    if ((areaName && areaName !== "local") || !(PENDING_KEY in changes)) return;
     const next = changes[PENDING_KEY]?.newValue as PendingRecord | undefined;
     if (next?.notification && next.expiresAt > Date.now()) {
       cb(next.notification);
@@ -201,6 +204,7 @@ export async function findNextAlertableEvent(): Promise<CalendarNotification | n
 
   const session = await readSharedGoogleSession();
   if (!session || !session.accessToken || !session.connections.calendar) return null;
+  if (session.expiresAt && session.expiresAt <= Date.now()) return null;
 
   const now = Date.now();
   const lastPoll = await readLastPoll();

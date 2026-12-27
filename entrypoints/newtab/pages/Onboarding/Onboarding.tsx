@@ -54,7 +54,8 @@ export function AuthScreen({ onRegister }: { onRegister: () => void }) {
   const signInGoogle = async () => {
     setBusy(true); setMessage("");
     try { await signInWithGoogle(); }
-    catch (error) { setMessage(error instanceof Error ? error.message : "Unable to continue with Google."); setBusy(false); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Unable to continue with Google."); }
+    finally { setBusy(false); }
   };
 
   const submit = async (event: React.FormEvent) => {
@@ -134,11 +135,10 @@ export function RegisterScreen({ onBack, onContinue }: { onBack: () => void; onC
 
 export default function Onboarding({ onComplete }: { onComplete: () => void }) {
   const { user } = useAuth();
-  const { addHabit, addWallpaper, setActiveWallpaper } = useSettings();
+  const { setHabits, addWallpaper, setActiveWallpaper } = useSettings();
   const [step, setStep] = useState(0);
   const [channel, setChannel] = useState<Channel | null>(null);
   const [selectedHabits, setSelectedHabits] = useState<OnboardingHabit[]>([]);
-  const [savedHabitNames, setSavedHabitNames] = useState<string[]>([]);
   const [newHabit, setNewHabit] = useState("");
   const [newHabitEmoji, setNewHabitEmoji] = useState("📚");
   const [newHabitColor, setNewHabitColor] = useState("#94c7a4");
@@ -159,11 +159,6 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
     setNewHabitColor("#94c7a4");
   };
   const continueOnboarding = () => {
-    if (step === 1) {
-      const unsavedHabits = selectedHabits.filter(habit => !savedHabitNames.includes(habit.name));
-      unsavedHabits.forEach(habit => addHabit({ ...habit, tracking: {} }));
-      if (unsavedHabits.length > 0) setSavedHabitNames(prev => [...prev, ...unsavedHabits.map(habit => habit.name)]);
-    }
     setStep(step + 1);
   };
 
@@ -187,8 +182,17 @@ export default function Onboarding({ onComplete }: { onComplete: () => void }) {
       wallpapers.forEach(item => { if (item.id === selected.id || item.id === selectedWallpaper) addWallpaper(item); });
       if (customWallpaper) addWallpaper(customWallpaper);
       setActiveWallpaper(selected.id);
-      // Keep the selected background available immediately on the next new-tab mount.
-      if (user) localStorage.setItem(userStorageKey(user.id, "activeWallpaper"), JSON.stringify(selected.id));
+      const habitsToSave: Habit[] = selectedHabits.map((habit, index) => ({
+        ...habit,
+        id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 11)}`,
+        tracking: {},
+      }));
+      setHabits(habitsToSave);
+      // Keep the selected habits and background available immediately on the next new-tab mount.
+      if (user) {
+        localStorage.setItem(userStorageKey(user.id, "habits"), JSON.stringify(habitsToSave));
+        localStorage.setItem(userStorageKey(user.id, "activeWallpaper"), JSON.stringify(selected.id));
+      }
       if (supabase && user) {
         await supabase.from("profiles").upsert({ id: user.id, name: profile.name ?? user.user_metadata.name ?? user.user_metadata.full_name ?? "", phone: profile.phone ?? user.user_metadata.phone ?? "" });
         await supabase.from("onboarding_preferences").upsert({ user_id: user.id, discovery_channel: channel, selected_plan: plan, onboarding_completed: true });

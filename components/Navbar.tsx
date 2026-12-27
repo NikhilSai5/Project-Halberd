@@ -26,7 +26,7 @@ const defaultNavItems: NavItem[] = [
   { icon: "timer", label: "Timer" },
   { icon: "analytics", label: "Analytics" },
   // { icon: "emoji_events", label: "Achievements" },
-  { icon: "construction", label: "Construction" },
+  { icon: "construction", label: "Tools" },
   { icon: "settings", label: "Settings" },
 ];
 
@@ -106,7 +106,7 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
                 title={item.label}
                 className={`icon-button dock-button transition-all ${
                   item.icon === activeItem
-                    ? "bg-primary-container/30 text-white"
+                    ? "dock-button--active"
                     : "text-white/80 hover:text-white transition-colors"
                 }`}
               >
@@ -133,8 +133,8 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
 
       {/* Left Sidebar Navigation */}
       {isLeft && (
-        <nav className="fixed left-0 top-0 bottom-0 z-50 w-20 md:w-24 bg-surface-white/80 dark:bg-surface-white/80 backdrop-blur-md border-r border-border-subtle flex flex-col items-center justify-start pt-20 pb-dock-inset px-2 md:px-3" aria-label="Primary navigation">
-          <div className="flex flex-col items-center gap-2 flex-1 overflow-y-auto">
+        <nav className="dock-sidebar dock-sidebar--left fixed left-0 top-0 bottom-0 z-50 w-20 md:w-24 flex flex-col items-center justify-start pt-20 pb-dock-inset px-2 md:px-3" aria-label="Primary navigation">
+          <div className="flex flex-col items-center gap-2 flex-1 overflow-y-auto scrollbar-hide">
             {navItems.map((item) => (
               <button
                 key={item.icon}
@@ -142,10 +142,8 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
                 aria-label={item.label}
                 aria-current={item.icon === activeItem ? "page" : undefined}
                 title={item.label}
-                className={`icon-button transition-all w-10 h-10 md:w-12 md:h-12 flex items-center justify-center rounded-xl ${
-                  item.icon === activeItem
-                    ? "bg-primary-container/30 text-primary"
-                    : "text-text-secondary hover:text-primary hover:bg-surface-container transition-colors"
+                className={`icon-button dock-sidebar-button transition-all w-10 h-10 md:w-12 md:h-12 flex items-center justify-center rounded-xl ${
+                  item.icon === activeItem ? "dock-sidebar-button--active" : ""
                 }`}
               >
                 <span
@@ -159,20 +157,20 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
               </button>
             ))}
           </div>
-          <div className="dock-meta dock-meta--right mb-4 text-center px-2">
+          <div className="dock-sidebar-meta mb-2 text-center px-1">
             <div className="flex items-center justify-center gap-1 mb-2">
-              <span className="material-symbols-outlined text-[18px] text-white" aria-hidden="true">light_mode</span>
-              <span className="font-label-secondary text-label-secondary text-white">24°</span>
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">light_mode</span>
+              <span className="font-label-secondary text-label-secondary">24°</span>
             </div>
-            <span className="material-symbols-outlined text-[20px] opacity-50 text-white" aria-hidden="true">pets</span>
+            <span className="material-symbols-outlined text-[20px] opacity-60" aria-hidden="true">pets</span>
           </div>
         </nav>
       )}
 
       {/* Right Sidebar Navigation */}
       {isRight && (
-        <nav className="fixed right-0 top-0 bottom-0 z-50 w-20 md:w-24 bg-surface-white/80 dark:bg-surface-white/80 backdrop-blur-md border-l border-border-subtle flex flex-col items-center justify-start pt-20 pb-dock-inset px-2 md:px-3" aria-label="Primary navigation">
-          <div className="flex flex-col items-center gap-2 flex-1 overflow-y-auto">
+        <nav className="dock-sidebar dock-sidebar--right fixed right-0 top-0 bottom-0 z-50 w-20 md:w-24 flex flex-col items-center justify-start pt-20 pb-dock-inset px-2 md:px-3" aria-label="Primary navigation">
+          <div className="flex flex-col items-center gap-2 flex-1 overflow-y-auto scrollbar-hide">
             {navItems.map((item) => (
               <button
                 key={item.icon}
@@ -180,10 +178,8 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
                 aria-label={item.label}
                 aria-current={item.icon === activeItem ? "page" : undefined}
                 title={item.label}
-                className={`icon-button transition-all w-10 h-10 md:w-12 md:h-12 flex items-center justify-center rounded-xl ${
-                  item.icon === activeItem
-                    ? "bg-primary-container/30 text-primary"
-                    : "text-text-secondary hover:text-primary hover:bg-surface-container transition-colors"
+                className={`icon-button dock-sidebar-button transition-all w-10 h-10 md:w-12 md:h-12 flex items-center justify-center rounded-xl ${
+                  item.icon === activeItem ? "dock-sidebar-button--active" : ""
                 }`}
               >
                 <span
@@ -197,12 +193,12 @@ export default function Navbar({ activeItem, navItems = defaultNavItems, onNavCl
               </button>
             ))}
           </div>
-          <div className="dock-meta dock-meta--right mb-4 text-center px-2">
+          <div className="dock-sidebar-meta mb-2 text-center px-1">
             <div className="flex items-center justify-center gap-1 mb-2">
-              <span className="material-symbols-outlined text-[18px] text-white" aria-hidden="true">light_mode</span>
-              <span className="font-label-secondary text-label-secondary text-white">24° </span>
+              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">light_mode</span>
+              <span className="font-label-secondary text-label-secondary">24°</span>
             </div>
-            <span className="material-symbols-outlined text-[20px] opacity-50 text-white" aria-hidden="true">pets</span>
+            <span className="material-symbols-outlined text-[20px] opacity-60" aria-hidden="true">pets</span>
           </div>
         </nav>
       )}

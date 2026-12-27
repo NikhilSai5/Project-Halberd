@@ -87,15 +87,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     if (!data.url) throw new Error("Supabase did not return a Google sign-in URL.");
 
-    const callbackUrl = await browser.runtime.sendMessage({
+    const response = await browser.runtime.sendMessage({
       type: "halberd-google-auth",
       authUrl: data.url,
-    }) as string;
-    const hash = callbackUrl.split("#")[1];
-    const params = new URLSearchParams(hash || "");
-    const accessToken = params.get("access_token");
-    const refreshToken = params.get("refresh_token");
-    if (!accessToken || !refreshToken) throw new Error("Google sign-in did not return a valid session.");
+    }) as { url?: string; error?: string } | string | undefined;
+
+    const callbackUrl = typeof response === "string" ? response : response?.url;
+    if (!callbackUrl) {
+      const message = typeof response === "object" && response?.error
+        ? response.error
+        : "Google sign-in did not return a callback URL. Check that your extension's chromiumapp.org/oauth2 redirect URL is allowed in Supabase.";
+      setError(message);
+      throw new Error(message);
+    }
+
+    const parsed = new URL(callbackUrl);
+    const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+    const queryParams = parsed.searchParams;
+    const oauthError = hashParams.get("error_description") || queryParams.get("error_description")
+      || hashParams.get("error") || queryParams.get("error");
+    if (oauthError) {
+      setError(oauthError);
+      throw new Error(oauthError);
+    }
+
+    const code = queryParams.get("code") || hashParams.get("code");
+    if (code) {
+      const { error: sessionError } = await supabase.auth.exchangeCodeForSession(code);
+      if (sessionError) {
+        setError(sessionError.message);
+        throw authError(sessionError);
+      }
+      return;
+    }
+
+    const accessToken = hashParams.get("access_token") || queryParams.get("access_token");
+    const refreshToken = hashParams.get("refresh_token") || queryParams.get("refresh_token");
+    if (!accessToken || !refreshToken) {
+      const message = "Google sign-in did not return a valid session.";
+      setError(message);
+      throw new Error(message);
+    }
 
     const { error: sessionError } = await supabase.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
     if (sessionError) {

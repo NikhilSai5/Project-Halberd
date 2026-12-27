@@ -1,10 +1,12 @@
 "use client";
 
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useId } from "react";
 import { useSettings, type Habit } from '@/lib/SettingsContext';
 import AnimatedEmoji from '@/components/AnimatedEmoji';
-import EmojiPicker, { SkinTonePickerLocation } from 'emoji-picker-react';
+import EmojiPicker, { SkinTonePickerLocation, Theme } from 'emoji-picker-react';
 import type { EmojiClickData } from 'emoji-picker-react';
+
+type HabitStatus = "done" | "missed" | "upcoming";
 
 export const EMOJIS = [
   "📚", "💪", "🔥", "⚡", "💧", "🎯", "🏆", "✨",
@@ -17,37 +19,90 @@ export const HABIT_COLORS = [
   "#d68b6b", "#6bd68b", "#8b6bd6", "#d66bd6", "#6bd6d6", "#d6d66b"
 ];
 
-function getDateStr(offset: number): string {
-  const date = new Date();
+const WEEKDAY_INITIALS = ["S", "M", "T", "W", "T", "F", "S"] as const;
+
+function formatLocalDateStr(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function parseLocalDate(dateStr: string): Date {
+  // Use local noon to avoid DST midnight transition quirks when stepping days.
+  return new Date(`${dateStr}T12:00:00`);
+}
+
+function getTodayDateStr(): string {
+  return formatLocalDateStr(new Date());
+}
+
+function getDateStrFrom(baseDateStr: string, offset: number): string {
+  const date = parseLocalDate(baseDateStr);
   date.setDate(date.getDate() + offset);
-  return date.toISOString().split("T")[0]!;
+  return formatLocalDateStr(date);
+}
+
+function getWeekdayInitial(dateStr: string): string {
+  return WEEKDAY_INITIALS[parseLocalDate(dateStr).getDay()]!;
 }
 
 function getDayLabel(dateStr: string): string {
-  const date = new Date(dateStr + "T00:00:00");
-  return date.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  return parseLocalDate(dateStr).toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
 }
 
 function getMonthDayLabel(dateStr: string): string {
-  const date = new Date(dateStr + "T00:00:00");
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return parseLocalDate(dateStr).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+  });
 }
 
-function getStreakCount(tracking: Record<string, "done" | "missed" | "upcoming">): number {
+function getStreakCount(tracking: Record<string, HabitStatus>, todayStr: string): number {
   let streak = 0;
-  const today = new Date();
-  for (let i = 0; i < 365; i++) {
-    const date = new Date(today);
-    date.setDate(date.getDate() - i);
-    const dateStr = date.toISOString().split("T")[0]!;
+  const baseDate = parseLocalDate(todayStr);
+  for (let i = 0; ; i++) {
+    const date = new Date(baseDate);
+    date.setDate(baseDate.getDate() - i);
+    const dateStr = formatLocalDateStr(date);
     const status = tracking[dateStr];
     if (status === "done") {
       streak++;
-    } else if (status === "missed" || status === "upcoming") {
+    } else if (i === 0 && (status === "upcoming" || status === undefined)) {
+      // Today hasn't been logged yet; keep counting backward from yesterday.
+      continue;
+    } else {
       break;
     }
   }
   return streak;
+}
+
+function getStatusCircleStyle(
+  status: HabitStatus,
+  habitColor: string,
+  upcomingBorder: string,
+  isToday: boolean
+): React.CSSProperties {
+  return {
+    borderColor:
+      status === "done"
+        ? habitColor
+        : status === "missed"
+          ? "#c9c9c9"
+          : upcomingBorder,
+    backgroundColor:
+      status === "done"
+        ? habitColor
+        : status === "missed"
+          ? "#f0f0f0"
+          : "transparent",
+    boxShadow: isToday ? "0 0 0 2px rgba(72, 101, 81, 0.2)" : undefined,
+  };
 }
 
 export const EmojiPickerPanel = ({
@@ -81,7 +136,7 @@ export const EmojiPickerPanel = ({
       <div style={{ maxWidth: '350px' }}>
         <EmojiPicker
           onEmojiClick={(data: EmojiClickData) => onSelect(data.emoji)}
-          theme={"light" as any}
+          theme={Theme.LIGHT}
           width="100%"
           height={350}
           lazyLoadEmojis
@@ -117,7 +172,11 @@ export const ColorPicker = ({
         {selected === color && (
           <span
             className="material-symbols-outlined text-white text-[18px]"
-            style={{ fontVariationSettings: "'FILL' 1" }}
+            style={{
+              fontVariationSettings: "'FILL' 1",
+              textShadow: "0 1px 2px rgba(0, 0, 0, 0.35)",
+            }}
+            aria-hidden="true"
           >
             check
           </span>
@@ -127,10 +186,16 @@ export const ColorPicker = ({
   </div>
 );
 
-export default function HabitTracker() {
+interface HabitTrackerProps {
+  onClose?: () => void;
+}
+
+export default function HabitTracker({ onClose }: HabitTrackerProps = {}) {
   const { habits, addHabit, updateHabit, deleteHabit, toggleHabitDate } = useSettings();
+  const [todayStr, setTodayStr] = useState<string>(getTodayDateStr);
   const [expandedHabit, setExpandedHabit] = useState<string | null>(null);
   const [closingHabit, setClosingHabit] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showCreatePanel, setShowCreatePanel] = useState(false);
   const [newHabitName, setNewHabitName] = useState("");
   const [newHabitEmoji, setNewHabitEmoji] = useState("📚");
@@ -139,25 +204,63 @@ export default function HabitTracker() {
   const [editHabitName, setEditHabitName] = useState("");
   const [editHabitEmoji, setEditHabitEmoji] = useState("");
   const [editHabitColor, setEditHabitColor] = useState("#94c7a4");
-  const nameInputRef = useRef<HTMLInputElement>(null);
+  const formIdPrefix = useId();
+  const nameInputId = `${formIdPrefix}-name`;
+  const emojiLabelId = `${formIdPrefix}-emoji`;
+  const colorLabelId = `${formIdPrefix}-color`;
+
+  // Keep date columns and streaks accurate when a tab remains open past midnight.
+  useEffect(() => {
+    const checkDate = () => {
+      const current = getTodayDateStr();
+      setTodayStr((prev) => (prev !== current ? current : prev));
+    };
+    const interval = window.setInterval(checkDate, 60000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  // Clear local UI state if a habit is deleted externally (e.g., from Settings or another tab).
+  useEffect(() => {
+    if (editingHabit && !habits.some((h) => h.id === editingHabit)) {
+      setEditingHabit(null);
+      setEditHabitName("");
+      setEditHabitEmoji("");
+      setEditHabitColor("#94c7a4");
+    }
+    if (expandedHabit && !habits.some((h) => h.id === expandedHabit)) {
+      setExpandedHabit(null);
+    }
+    if (closingHabit && !habits.some((h) => h.id === closingHabit)) {
+      setClosingHabit(null);
+    }
+    if (confirmDeleteId && !habits.some((h) => h.id === confirmDeleteId)) {
+      setConfirmDeleteId(null);
+    }
+  }, [habits, editingHabit, expandedHabit, closingHabit, confirmDeleteId]);
 
   const weeklyDates = useMemo(() => {
     const dates: string[] = [];
     for (let i = -6; i <= 0; i++) {
-      dates.push(getDateStr(i));
+      dates.push(getDateStrFrom(todayStr, i));
     }
     return dates;
-  }, []);
+  }, [todayStr]);
 
   const monthlyDates = useMemo(() => {
     const dates: string[] = [];
     for (let i = -34; i <= 0; i++) {
-      dates.push(getDateStr(i));
+      dates.push(getDateStrFrom(todayStr, i));
     }
     return dates;
-  }, []);
+  }, [todayStr]);
+
+  const monthlyStartOffset = useMemo(() => {
+    const first = monthlyDates[0];
+    return first ? parseLocalDate(first).getDay() : 0;
+  }, [monthlyDates]);
 
   const toggleExpand = (id: string) => {
+    setConfirmDeleteId(null);
     if (expandedHabit === id) {
       setClosingHabit(id);
       setExpandedHabit(null);
@@ -167,18 +270,26 @@ export default function HabitTracker() {
     }
   };
 
-  const handleClosingAnimationEnd = (habitId: string) => {
+  const handleClosingAnimationEnd = (
+    e: React.AnimationEvent<HTMLDivElement>,
+    habitId: string
+  ) => {
+    if (e.target !== e.currentTarget || e.animationName !== "slide-up") return;
     setClosingHabit((prev) => (prev === habitId ? null : prev));
+  };
+
+  const handleOpenCreate = () => {
+    setClosingHabit(null);
+    setConfirmDeleteId(null);
+    setEditingHabit(null);
+    setShowCreatePanel(true);
   };
 
   const handleCreateHabit = () => {
     if (!newHabitName.trim()) return;
-    const tracking: Record<string, "done" | "missed" | "upcoming"> = {};
-    const today = new Date();
+    const tracking: Record<string, HabitStatus> = {};
     for (let i = 34; i >= 0; i--) {
-      const date = new Date(today);
-      date.setDate(date.getDate() - i);
-      tracking[date.toISOString().split("T")[0]!] = "upcoming";
+      tracking[getDateStrFrom(todayStr, -i)] = "upcoming";
     }
 
     addHabit({
@@ -202,6 +313,9 @@ export default function HabitTracker() {
   };
 
   const startEditHabit = (habit: Habit) => {
+    setClosingHabit(null);
+    setConfirmDeleteId(null);
+    setShowCreatePanel(false);
     setEditingHabit(habit.id);
     setEditHabitName(habit.name);
     setEditHabitEmoji(habit.emoji);
@@ -230,39 +344,19 @@ export default function HabitTracker() {
 
   const handleDeleteHabit = (habitId: string) => {
     deleteHabit(habitId);
+    setConfirmDeleteId(null);
     if (expandedHabit === habitId) {
       setExpandedHabit(null);
     }
     if (closingHabit === habitId) {
       setClosingHabit(null);
     }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleCreateHabit();
-    } else if (e.key === "Escape") {
-      handleCancelCreate();
+    if (editingHabit === habitId) {
+      handleCancelEdit();
     }
   };
-
-  useEffect(() => {
-    if (showCreatePanel) {
-      setTimeout(() => nameInputRef.current?.focus(), 100);
-    }
-  }, [showCreatePanel]);
-
-  useEffect(() => {
-    if (editingHabit) {
-      setTimeout(() => nameInputRef.current?.focus(), 100);
-    }
-  }, [editingHabit]);
-
-  const dayLabels = ["M", "T", "W", "T", "F", "S", "S"];
 
   const renderHabitForm = (
-    habitId: string | null,
     name: string,
     setName: (v: string) => void,
     emoji: string,
@@ -273,34 +367,75 @@ export default function HabitTracker() {
     onCancel: () => void,
     saveLabel: string
   ) => (
-    <div className="space-y-4 bg-white rounded-xl border border-[#e5e5e5] p-4 animate-fade-in" style={{ borderRadius: '12px', borderColor: '#e5e5e5' }}>
+    <div className="space-y-4 rounded-xl border border-[#e5e5e5] bg-[#fafafa] p-5 animate-fade-in">
       <div>
-        <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Habit Name</label>
+        <label
+          htmlFor={nameInputId}
+          className="block mb-2 text-[13px] font-medium text-[#555]"
+          style={{ letterSpacing: '0.5px' }}
+        >
+          Habit Name
+        </label>
         <input
-          ref={nameInputRef}
+          id={nameInputId}
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") { e.preventDefault(); onSave(); }
-            else if (e.key === "Escape") { e.preventDefault(); onCancel(); }
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              onSave();
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              onCancel();
+            }
           }}
           placeholder="e.g., Read 20 minutes"
-          className="w-full bg-transparent border border-[#e5e5e5] rounded-lg px-3 py-2 text-[14px] text-[#262626] focus:outline-none focus:ring-1 focus:ring-[#94c7a4] focus:border-[#94c7a4]"
+          className="w-full bg-white border border-[#e5e5e5] rounded-lg px-3 py-2 text-[14px] text-[#262626] focus:outline-none focus:ring-1 focus:ring-[#486551] focus:border-[#486551]"
           autoFocus
         />
       </div>
       <div>
-        <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Emoji</label>
-        <EmojiPickerPanel selected={emoji} onSelect={setEmoji} />
+        <span
+          id={emojiLabelId}
+          className="block mb-2 text-[13px] font-medium text-[#555]"
+          style={{ letterSpacing: '0.5px' }}
+        >
+          Emoji
+        </span>
+        <div role="group" aria-labelledby={emojiLabelId}>
+          <EmojiPickerPanel selected={emoji} onSelect={setEmoji} />
+        </div>
       </div>
       <div>
-        <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Color</label>
-        <ColorPicker selected={color} onSelect={setColor} />
+        <span
+          id={colorLabelId}
+          className="block mb-2 text-[13px] font-medium text-[#555]"
+          style={{ letterSpacing: '0.5px' }}
+        >
+          Color
+        </span>
+        <div role="group" aria-labelledby={colorLabelId}>
+          <ColorPicker selected={color} onSelect={setColor} />
+        </div>
       </div>
       <div className="flex gap-3 pt-2">
-        <button onClick={onCancel} className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium border border-[#e5e5e5] text-[#262626] hover:bg-[#f5f5f5] transition-colors">Cancel</button>
-        <button onClick={onSave} disabled={!name.trim()} className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors" style={{ backgroundColor: '#94c7a4' }}>{saveLabel}</button>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium border border-[#e5e5e5] bg-white text-[#262626] hover:bg-[#f5f5f5] transition-colors"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={onSave}
+          disabled={!name.trim()}
+          className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium text-white bg-[#486551] hover:bg-[#3c5544] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+        >
+          {saveLabel}
+        </button>
       </div>
     </div>
   );
@@ -308,24 +443,43 @@ export default function HabitTracker() {
   return (
     <div className="page-shell page-shell--centered font-body-main text-text-primary antialiased selection:bg-primary-container selection:text-on-primary-container relative overflow-hidden">
       <main className="page-main page-main--raised flex-1 flex flex-col items-center justify-center z-10">
-        <div
-          className="w-full overflow-y-auto scrollbar-hide flex flex-col"
-          style={{ maxWidth: '515px', maxHeight: 'calc(100vh - 204px)', background: '#ffffff', borderRadius: '12px', boxShadow: '0 12px 35px rgba(0, 0, 0, 0.18)' }}
-        >
-          {/* Header */}
-          <header className="flex items-center justify-between px-6 py-3 border-b border-[#e5e5e5]" style={{ height: '58px' }}>
-            <h1 style={{ fontSize: '15px', fontWeight: 600, letterSpacing: '1px', margin: 0, color: '#262626' }}>HABIT TRACKER</h1>
-            <button type="button" aria-label="Close" style={{ border: 'none', background: 'transparent', color: '#333', fontSize: '24px', lineHeight: 1, cursor: 'pointer', padding: '2px', fontWeight: 300 }}>×</button>
+        <div className="habit-tracker-card w-full flex flex-col overflow-hidden">
+          {/* Header (stays pinned while content scrolls) */}
+          <header className="habit-tracker-header flex items-center justify-between border-b border-[#e5e5e5] flex-shrink-0">
+            <h1 style={{ fontSize: '15px', fontWeight: 600, letterSpacing: '1px', margin: 0, color: '#262626' }}>
+              HABIT TRACKER
+            </h1>
+            {onClose ? (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close habit tracker"
+                className="icon-button"
+              >
+                <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-disabled="true"
+                aria-label="Close habit tracker unavailable"
+                title="Closing habit tracker is not available yet"
+                onClick={(event) => event.preventDefault()}
+                className="control-unavailable icon-button"
+              >
+                <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
+              </button>
+            )}
           </header>
 
-          {/* Content */}
-          <div style={{ padding: '21px 25px 17px' }}>
+          {/* Scrollable Content */}
+          <div className="habit-tracker-body flex-1 min-h-0 overflow-y-auto scrollbar-hide">
             {editingHabit ? (
-              /* Edit habit panel */
               <div className="animate-fade-in">
-                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 17px' }}>EDIT HABIT</p>
+                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 17px' }}>
+                  EDIT HABIT
+                </p>
                 {renderHabitForm(
-                  editingHabit,
                   editHabitName,
                   setEditHabitName,
                   editHabitEmoji,
@@ -339,210 +493,309 @@ export default function HabitTracker() {
               </div>
             ) : !showCreatePanel ? (
               <>
-                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 17px' }}>THIS WEEK</p>
-
-                {/* Day labels */}
-                <div className="grid items-center" style={{ gridTemplateColumns: '1fr 184px 18px', marginBottom: '4px' }}>
-                  <div />
-                  <div className="grid grid-cols-7 text-center" style={{ color: '#777', fontSize: '12px', fontWeight: 500 }}>
-                    {dayLabels.map((day, i) => <span key={i}>{day}</span>)}
-                  </div>
-                  <div />
-                </div>
+                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 14px' }}>
+                  THIS WEEK
+                </p>
 
                 {habits.length === 0 ? (
                   <div className="text-center py-12" style={{ color: '#858585' }}>
                     <p style={{ fontSize: '14px' }}>No habits yet. Click &quot;Add habit&quot; to create one.</p>
                   </div>
                 ) : (
-                  <div>
-                    {habits.map((habit) => {
-                      const isExpanded = expandedHabit === habit.id;
-                      const isClosing = closingHabit === habit.id;
-                      return (
-                        <div key={habit.id} className="relative" style={{ borderBottom: '1px solid #e5e5e5' }}>
-                          {/* Habit row */}
-                          <div className="flex items-center" style={{ minHeight: '72px' }}>
-                            {/* Icon + Name */}
-                            <div className="flex items-center gap-4 flex-1 min-w-0" style={{ gap: '16px' }}>
-                              <div className="flex-shrink-0 flex items-center justify-center overflow-hidden" style={{ width: '46px', height: '46px', border: '1px solid #d8d8d8', borderRadius: '9px', fontSize: '23px', color: '#292929', backgroundColor: '#fafafa' }}>
-                                <AnimatedEmoji emoji={habit.emoji} size={25} />
-                              </div>
-                              <div className="min-w-0">
-                                <p className="truncate" style={{ fontSize: '14px', fontWeight: 500, color: '#292929', margin: '0 0 5px' }}>{habit.name}</p>
-                                <p style={{ fontSize: '13px', color: '#555', margin: 0 }}>{getStreakCount(habit.tracking)} day streak</p>
-                              </div>
-                            </div>
-
-                            {/* Weekly dots - right aligned */}
-                            <div className="flex items-center justify-end flex-shrink-0" style={{ width: '184px' }}>
-                              <div className="grid grid-cols-7 items-center justify-items-center" style={{ gap: '12px' }}>
-                                {weeklyDates.map((dateStr) => {
-                                  const status = habit.tracking[dateStr] || "upcoming";
-                                  const habitColor = habit.color || "#94c7a4";
-                                  return (
-                                    <button
-                                      key={dateStr}
-                                      onClick={() => toggleHabitDate(habit.id, dateStr)}
-                                      className="cursor-pointer transition-transform duration-150 hover:scale-110"
-                                      style={{
-                                        width: '14px',
-                                        height: '14px',
-                                        borderRadius: '50%',
-                                        border: '1.4px solid',
-                                        borderColor: status === "done" ? habitColor : '#aeb3b0',
-                                        backgroundColor: status === "done" ? habitColor : 'transparent',
-                                      }}
-                                      title={getDayLabel(dateStr)}
-                                      aria-label={`${getDayLabel(dateStr)}: ${status}`}
-                                    />
-                                  );
-                                })}
-                              </div>
-                            </div>
-
-                            {/* Chevron */}
-                            <button
-                              onClick={() => toggleExpand(habit.id)}
-                              onKeyDown={(e) => {
-                                if (e.key === "ArrowRight" && !isExpanded) { e.preventDefault(); toggleExpand(habit.id); }
-                                else if (e.key === "ArrowLeft" && isExpanded) { e.preventDefault(); toggleExpand(habit.id); }
-                              }}
-                              className="flex items-center justify-center w-6 h-6 rounded-full transition-all duration-300 ease-out"
+                  <>
+                    {/* Rolling 7-day weekday labels aligned to the dot grid */}
+                    <div className="habit-tracker-week-header" aria-hidden="true">
+                      <div />
+                      <div className="habit-tracker-dots-grid text-center">
+                        {weeklyDates.map((dateStr) => {
+                          const isToday = dateStr === todayStr;
+                          return (
+                            <span
+                              key={dateStr}
+                              title={isToday ? `${getDayLabel(dateStr)} (today)` : getDayLabel(dateStr)}
                               style={{
-                                fontSize: '22px',
-                                fontWeight: 300,
-                                color: '#292929',
-                                transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                                fontSize: '12px',
+                                fontWeight: isToday ? 600 : 500,
+                                color: isToday ? '#262626' : '#777',
                               }}
-                              aria-expanded={isExpanded}
-                              tabIndex={0}
                             >
-                              ›
-                            </button>
-                          </div>
+                              {getWeekdayInitial(dateStr)}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <div className="w-6" />
+                    </div>
 
-                          {/* Expanded monthly dropdown - appears under this habit */}
-                          {(isExpanded || isClosing) && (
-                            <div
-                              className={`${isClosing ? 'animate-slide-up' : 'animate-slide-down'} z-10`}
-                              style={{ marginTop: '8px', marginBottom: '4px', overflow: 'scroll', scrollbarWidth: 'none', msOverflowStyle: 'none' }}
-                              onAnimationEnd={() => handleClosingAnimationEnd(habit.id)}
-                              role="region"
-                              aria-label={`Monthly view for ${habit.name}`}
-                            >
-                              <div className="rounded-xl border border-[#e5e5e5] bg-white" style={{ borderRadius: '12px', padding: '14px 16px' }}>
-                                <div className="flex items-center justify-between mb-3">
-                                  <span style={{ fontSize: '11px', fontWeight: 600, letterSpacing: '1.5px', color: '#999' }}>THIS MONTH</span>
-                                  <div className="flex items-center gap-0.5">
-                                    <button onClick={() => startEditHabit(habit)} className="p-1 rounded-md hover:bg-[#f0f0f0] transition-colors" aria-label="Edit habit">
-                                      <span className="material-symbols-outlined text-[16px] text-[#999]" aria-hidden="true">edit</span>
-                                    </button>
-                                    <button onClick={() => handleDeleteHabit(habit.id)} className="p-1 rounded-md hover:bg-[#f0f0f0] transition-colors" aria-label="Delete habit">
-                                      <span className="material-symbols-outlined text-[16px] text-[#999]" aria-hidden="true">delete</span>
-                                    </button>
-                                  </div>
+                    <div>
+                      {habits.map((habit) => {
+                        const isExpanded = expandedHabit === habit.id;
+                        const isClosing = closingHabit === habit.id;
+                        const isConfirmingDelete = confirmDeleteId === habit.id;
+                        const habitColor = habit.color || "#94c7a4";
+                        const panelId = `${formIdPrefix}-panel-${habit.id}`;
+                        const streak = getStreakCount(habit.tracking, todayStr);
+
+                        return (
+                          <div key={habit.id} className="relative" style={{ borderBottom: '1px solid #e5e5e5' }}>
+                            {/* Habit row */}
+                            <div className="habit-tracker-row">
+                              {/* Icon + Name */}
+                              <div className="habit-tracker-info flex items-center flex-1 min-w-0">
+                                <div
+                                  className="habit-tracker-emoji flex-shrink-0 flex items-center justify-center overflow-hidden"
+                                  style={{
+                                    border: '1px solid #d8d8d8',
+                                    borderRadius: '9px',
+                                    fontSize: '23px',
+                                    color: '#292929',
+                                    backgroundColor: '#fafafa',
+                                  }}
+                                >
+                                  <AnimatedEmoji key={habit.emoji} emoji={habit.emoji} size={25} />
                                 </div>
+                                <div className="min-w-0">
+                                  <p className="truncate" style={{ fontSize: '14px', fontWeight: 500, color: '#292929', margin: '0 0 4px' }}>
+                                    {habit.name}
+                                  </p>
+                                  <p style={{ fontSize: '13px', color: '#555', margin: 0 }}>
+                                    {streak} day streak
+                                  </p>
+                                </div>
+                              </div>
 
-                                <div>
-                                    <div className="grid gap-x-[6px] gap-y-[5px] w-max" style={{ gridTemplateColumns: 'repeat(7, 16px)' }}>
-                                      {["S","M","T","W","T","F","S"].map((d, i) => (
-                                        <div key={i} className="flex items-center justify-center" style={{ fontSize: '9px', fontWeight: 600, color: '#bbb', letterSpacing: '0.5px' }}>
+                              {/* Weekly dots */}
+                              <div className="habit-tracker-dots-wrap">
+                                <div className="habit-tracker-dots-grid items-center justify-items-center">
+                                  {weeklyDates.map((dateStr) => {
+                                    const status: HabitStatus = habit.tracking[dateStr] || "upcoming";
+                                    const isToday = dateStr === todayStr;
+                                    const labelDate = isToday ? `${getDayLabel(dateStr)} (today)` : getDayLabel(dateStr);
+                                    return (
+                                      <button
+                                        key={dateStr}
+                                        type="button"
+                                        onClick={() => toggleHabitDate(habit.id, dateStr)}
+                                        className="habit-tracker-dot-btn group"
+                                        title={`${labelDate}: ${status}`}
+                                        aria-label={`${habit.name}, ${labelDate}: ${status}`}
+                                      >
+                                        <span
+                                          className="habit-tracker-day-label-mobile"
+                                          style={{
+                                            fontWeight: isToday ? 600 : 500,
+                                            color: isToday ? '#262626' : '#777',
+                                          }}
+                                          aria-hidden="true"
+                                        >
+                                          {getWeekdayInitial(dateStr)}
+                                        </span>
+                                        <span
+                                          className="habit-tracker-week-dot transition-transform duration-150 group-hover:scale-110"
+                                          style={getStatusCircleStyle(status, habitColor, "#aeb3b0", isToday)}
+                                          aria-hidden="true"
+                                        />
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {/* Chevron */}
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(habit.id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "ArrowRight" && !isExpanded) {
+                                    e.preventDefault();
+                                    toggleExpand(habit.id);
+                                  } else if (e.key === "ArrowLeft" && isExpanded) {
+                                    e.preventDefault();
+                                    toggleExpand(habit.id);
+                                  }
+                                }}
+                                className="habit-tracker-chevron flex items-center justify-center w-6 h-6 flex-shrink-0 rounded-full transition-transform duration-300 ease-out"
+                                style={{
+                                  fontSize: '22px',
+                                  fontWeight: 300,
+                                  color: '#292929',
+                                  transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                                }}
+                                aria-label={`${isExpanded ? "Collapse" : "Expand"} details for ${habit.name}`}
+                                aria-expanded={isExpanded}
+                                aria-controls={isExpanded || isClosing ? panelId : undefined}
+                              >
+                                <span aria-hidden="true">›</span>
+                              </button>
+                            </div>
+
+                            {/* Expanded monthly dropdown */}
+                            {(isExpanded || isClosing) && (
+                              <div
+                                id={panelId}
+                                className={`${isClosing ? 'animate-slide-up' : 'animate-slide-down'} z-10`}
+                                style={{ marginTop: '4px', marginBottom: '12px' }}
+                                onAnimationEnd={(e) => handleClosingAnimationEnd(e, habit.id)}
+                                role="region"
+                                aria-label={`Monthly view for ${habit.name}`}
+                              >
+                                <div className="rounded-xl border border-[#e5e5e5] bg-white overflow-x-auto scrollbar-hide" style={{ borderRadius: '12px', padding: '14px 16px' }}>
+                                  <div className="flex items-center justify-between gap-2 mb-3">
+                                    <span style={{ fontSize: '11px', fontWeight: 600, letterSpacing: '1.5px', color: '#858585' }}>
+                                      THIS MONTH
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      {isConfirmingDelete ? (
+                                        <div
+                                          className="flex items-center gap-1.5"
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Escape") {
+                                              e.preventDefault();
+                                              setConfirmDeleteId(null);
+                                            }
+                                          }}
+                                        >
+                                          <span style={{ fontSize: '11px', color: '#707070' }}>Delete?</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteId(null)}
+                                            className="px-2 py-0.5 rounded text-[11px] font-medium text-[#555] hover:bg-[#f0f0f0] transition-colors"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteHabit(habit.id)}
+                                            className="px-2 py-0.5 rounded text-[11px] font-medium text-white bg-[#ba1a1a] hover:bg-[#93000a] transition-colors"
+                                            aria-label={`Confirm delete ${habit.name}`}
+                                          >
+                                            Delete
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => startEditHabit(habit)}
+                                            className="p-1 rounded-md hover:bg-[#f0f0f0] transition-colors"
+                                            aria-label={`Edit ${habit.name}`}
+                                            title={`Edit ${habit.name}`}
+                                          >
+                                            <span className="material-symbols-outlined text-[16px] text-[#707070]" aria-hidden="true">edit</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteId(habit.id)}
+                                            className="p-1 rounded-md hover:bg-[#f0f0f0] transition-colors"
+                                            aria-label={`Delete ${habit.name}`}
+                                            title={`Delete ${habit.name}`}
+                                          >
+                                            <span className="material-symbols-outlined text-[16px] text-[#707070]" aria-hidden="true">delete</span>
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <div className="habit-tracker-month-grid w-max">
+                                      {WEEKDAY_INITIALS.map((d, i) => (
+                                        <div
+                                          key={i}
+                                          className="flex items-center justify-center"
+                                          style={{ fontSize: '9px', fontWeight: 600, color: '#999', letterSpacing: '0.5px', height: '14px' }}
+                                          aria-hidden="true"
+                                        >
                                           {d}
                                         </div>
                                       ))}
+                                      {Array.from({ length: monthlyStartOffset }, (_, i) => (
+                                        <div key={`spacer-${i}`} aria-hidden="true" />
+                                      ))}
                                       {monthlyDates.map((dateStr) => {
-                                        const status = habit.tracking[dateStr] || "upcoming";
-                                        const habitColor = habit.color || "#94c7a4";
+                                        const status: HabitStatus = habit.tracking[dateStr] || "upcoming";
+                                        const isToday = dateStr === todayStr;
+                                        const labelDate = isToday ? `${getMonthDayLabel(dateStr)} (today)` : getMonthDayLabel(dateStr);
                                         return (
                                           <button
                                             key={dateStr}
+                                            type="button"
                                             onClick={() => toggleHabitDate(habit.id, dateStr)}
-                                            className="cursor-pointer hover:scale-125 transition-transform duration-150"
-                                            style={{
-                                              width: '16px',
-                                              height: '16px',
-                                              borderRadius: '50%',
-                                              border: status === "done" ? `2px solid ${habitColor}` : status === "missed" ? '2px solid #d8d8d8' : '2px solid #eaeaea',
-                                              backgroundColor: status === "done" ? habitColor : status === "missed" ? '#f0f0f0' : 'transparent',
-                                            }}
-                                            aria-label={`${getMonthDayLabel(dateStr)}: ${status}`}
-                                            title={`${getMonthDayLabel(dateStr)}: ${status}`}
-                                          />
+                                            className="habit-tracker-month-dot-btn group"
+                                            aria-label={`${habit.name}, ${labelDate}: ${status}`}
+                                            title={`${labelDate}: ${status}`}
+                                          >
+                                            <span
+                                              className="habit-tracker-month-dot transition-transform duration-150 group-hover:scale-125"
+                                              style={getStatusCircleStyle(status, habitColor, "#d4d4d4", isToday)}
+                                              aria-hidden="true"
+                                            />
+                                          </button>
                                         );
                                       })}
                                     </div>
                                     {/* Legend */}
-                                    <div className="flex items-center gap-3 mt-3 pt-2.5 border-t border-[#f0f0f0]">
+                                    <div className="flex flex-wrap items-center gap-3 mt-3 pt-2.5 border-t border-[#f0f0f0]">
                                       <div className="flex items-center gap-1.5">
-                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: `2px solid ${habit.color || "#94c7a4"}`, backgroundColor: habit.color || "#94c7a4" }} />
-                                        <span style={{ fontSize: '10px', color: '#999' }}>Done</span>
+                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: `2px solid ${habitColor}`, backgroundColor: habitColor }} aria-hidden="true" />
+                                        <span style={{ fontSize: '10px', color: '#777' }}>Done</span>
                                       </div>
                                       <div className="flex items-center gap-1.5">
-                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: '2px solid #d8d8d8', backgroundColor: '#f0f0f0' }} />
-                                        <span style={{ fontSize: '10px', color: '#999' }}>Missed</span>
+                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: '2px solid #c9c9c9', backgroundColor: '#f0f0f0' }} aria-hidden="true" />
+                                        <span style={{ fontSize: '10px', color: '#777' }}>Missed</span>
                                       </div>
                                       <div className="flex items-center gap-1.5">
-                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: '2px solid #eaeaea', backgroundColor: 'transparent' }} />
-                                        <span style={{ fontSize: '10px', color: '#999' }}>Upcoming</span>
+                                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', border: '2px solid #d4d4d4', backgroundColor: 'transparent' }} aria-hidden="true" />
+                                        <span style={{ fontSize: '10px', color: '#777' }}>Upcoming</span>
                                       </div>
                                     </div>
                                   </div>
+                                </div>
                               </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
                 )}
 
                 {/* Add habit button */}
-                <div style={{ marginTop: '14px', paddingLeft: '12px' }}>
+                <div style={{ marginTop: '14px' }}>
                   <button
-                    onClick={() => setShowCreatePanel(true)}
-                    className="flex items-center gap-3 transition-colors duration-150 cursor-pointer group rounded-lg"
+                    type="button"
+                    onClick={handleOpenCreate}
+                    className="flex items-center gap-3 transition-colors duration-150 cursor-pointer group rounded-lg hover:bg-[#f0f0f0]"
                     style={{ height: '50px', paddingInline: '12px', fontSize: '14px', color: '#292929' }}
-                    onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f0f0f0')}
-                    onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
                     aria-label="Add new habit"
                   >
-                    <span className="transition-transform duration-200 group-hover:rotate-90 group-hover:scale-110" style={{ fontSize: '27px', fontWeight: 300, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px', height: '24px' }}>+</span>
+                    <span
+                      className="transition-transform duration-200 group-hover:rotate-90 group-hover:scale-110"
+                      style={{ fontSize: '27px', fontWeight: 300, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', width: '24px', height: '24px' }}
+                      aria-hidden="true"
+                    >
+                      +
+                    </span>
                     <span style={{ fontWeight: 500 }}>Add habit</span>
                   </button>
                 </div>
               </>
             ) : (
-              /* Create new habit form */
               <div className="animate-fade-in">
-                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 17px' }}>NEW HABIT</p>
-                <div className="rounded-xl border border-[#e5e5e5] p-6" style={{ background: '#fafafa' }}>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Habit Name</label>
-                    <input
-                      ref={nameInputRef}
-                      type="text"
-                      value={newHabitName}
-                      onChange={(e) => setNewHabitName(e.target.value)}
-                      onKeyDown={handleKeyDown}
-                      placeholder="e.g., Read 20 minutes"
-                      className="w-full bg-transparent border border-[#e5e5e5] rounded-lg px-3 py-2 text-[14px] text-[#262626] focus:outline-none focus:ring-1 focus:ring-[#94c7a4] focus:border-[#94c7a4]"
-                      autoFocus
-                    />
-                  </div>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Emoji</label>
-                    <EmojiPickerPanel selected={newHabitEmoji} onSelect={setNewHabitEmoji} />
-                  </div>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label className="block mb-2 text-[13px] font-medium text-[#555]" style={{ letterSpacing: '0.5px' }}>Color</label>
-                    <ColorPicker selected={newHabitColor} onSelect={setNewHabitColor} />
-                  </div>
-                  <div className="flex gap-3" style={{ paddingTop: '16px' }}>
-                    <button onClick={handleCancelCreate} className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium border border-[#e5e5e5] text-[#262626] hover:bg-[#f5f5f5] transition-colors">Cancel</button>
-                    <button onClick={handleCreateHabit} disabled={!newHabitName.trim()} className="flex-1 px-4 py-2.5 rounded-lg text-[14px] font-medium text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors" style={{ backgroundColor: '#94c7a4' }}>Create</button>
-                  </div>
-                </div>
+                <p style={{ fontSize: '13px', color: '#858585', fontWeight: 500, letterSpacing: '1px', margin: '0 0 17px' }}>
+                  NEW HABIT
+                </p>
+                {renderHabitForm(
+                  newHabitName,
+                  setNewHabitName,
+                  newHabitEmoji,
+                  setNewHabitEmoji,
+                  newHabitColor,
+                  setNewHabitColor,
+                  handleCreateHabit,
+                  handleCancelCreate,
+                  "Create"
+                )}
               </div>
             )}
           </div>

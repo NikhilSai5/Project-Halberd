@@ -63,16 +63,45 @@ export interface SharedGoogleSession {
 }
 
 const SHARED_GOOGLE_SESSION_KEY = "halberd.google.sharedSession";
+const calendarCachePrefix = (userId: string) => `halberd.calendar.cache.${userId}.`;
+
+/**
+ * Removes all cached Google Calendar month entries for the given user.
+ * Safe to call even when localStorage is unavailable or restricted.
+ */
+export function clearCalendarCacheForUser(userId: string): void {
+  if (!userId) return;
+  try {
+    const prefix = calendarCachePrefix(userId);
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(prefix)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Best-effort cleanup when storage is unavailable.
+  }
+}
 
 async function mirrorGoogleSessionToExtensionStorage(userId: string): Promise<void> {
   try {
+    const connections = getGoogleConnection(userId);
     const tokens = getStoredTokens(userId);
+    if ((!connections.calendar && !connections.tasks) || !tokens?.accessToken) {
+      await clearGoogleSessionFromExtensionStorage();
+      return;
+    }
     const session: SharedGoogleSession = {
       userId,
-      accessToken: tokens?.accessToken ?? null,
-      refreshToken: tokens?.refreshToken ?? null,
-      expiresAt: tokens?.expiresAt ?? null,
-      connections: getGoogleConnection(userId),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken ?? null,
+      expiresAt: tokens.expiresAt ?? null,
+      connections,
     };
     await browser.storage.local.set({ [SHARED_GOOGLE_SESSION_KEY]: session });
   } catch {
@@ -160,15 +189,18 @@ async function getExtensionGoogleToken(interactive = true): Promise<string | nul
 export async function removeGoogleConnection(userId: string, service: keyof GoogleConnectionState): Promise<void> {
   const next = { ...getGoogleConnection(userId), [service]: false };
   localStorage.setItem(`halberd.google.connections.${userId}`, JSON.stringify(next));
+  if (service === "calendar") {
+    clearCalendarCacheForUser(userId);
+  }
   if (next.calendar || next.tasks) {
-    void mirrorGoogleSessionToExtensionStorage(userId);
+    await mirrorGoogleSessionToExtensionStorage(userId);
     return;
   }
 
   const tokens = getStoredTokens(userId);
   localStorage.removeItem(tokenKey(userId));
   localStorage.removeItem(providerTokenKey(userId));
-  void clearGoogleSessionFromExtensionStorage();
+  await clearGoogleSessionFromExtensionStorage();
   if (tokens?.accessToken) {
     await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokens.accessToken)}`, { method: "POST" }).catch(() => {});
   }
@@ -205,7 +237,13 @@ export async function connectGoogle(userId: string, service: keyof GoogleConnect
     },
   });
   if (error || !data.url) throw new Error(error?.message || "Unable to start Google authorization.");
-  const callbackUrl = await browser.runtime.sendMessage({ type: "halberd-google-auth", authUrl: data.url }) as string;
+  const authResponse = await browser.runtime.sendMessage({ type: "halberd-google-auth", authUrl: data.url }) as { url?: string; error?: string } | string | undefined;
+  const callbackUrl = typeof authResponse === "string" ? authResponse : authResponse?.url;
+  if (!callbackUrl) {
+    throw new Error(typeof authResponse === "object" && authResponse?.error
+      ? authResponse.error
+      : "Google authorization did not return a callback URL.");
+  }
   const parsed = new URL(callbackUrl);
   const hash = new URLSearchParams(parsed.hash.replace(/^#/, ""));
   const query = parsed.searchParams;

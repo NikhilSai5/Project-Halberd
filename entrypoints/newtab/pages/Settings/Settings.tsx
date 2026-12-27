@@ -1,8 +1,19 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
-import { useSettings, type TodoGroup, type TodoItem, type WallpaperFile } from '@/lib/SettingsContext';
+import { useState, useRef, useEffect, useCallback } from "react";
+import { browser } from "wxt/browser";
+import {
+  useSettings,
+  type WallpaperFile,
+  type AppFontFamily,
+  type AppFontSize,
+  type NavbarPosition,
+  type Habit,
+  type TodoGroup,
+  type AppearanceSettings,
+} from '@/lib/SettingsContext';
 import { useAuth } from '@/lib/AuthContext';
+import { supabase } from '@/lib/supabase';
 import { connectGoogle, getGoogleConnection, listGoogleTasks, removeGoogleConnection, updateGoogleTask, type GoogleTask } from '@/lib/googleIntegrations';
 import { loadNotificationSettings, saveNotificationSettings, type CalendarNotificationSettings } from '@/lib/calendarNotifications';
 import { userStorageKey } from '@/lib/userStorage';
@@ -24,11 +35,11 @@ const navItems = [
 ];
 
 const accentColors = [
-  { color: "#486551", label: "Primary", selected: true },
-  { color: "#E38C9D", label: "Pink", selected: false },
-  { color: "#B69BCB", label: "Purple", selected: false },
-  { color: "#E8A65D", label: "Orange", selected: false },
-  { color: "#add6fa", label: "Blue", selected: false, border: true },
+  { color: "#486551", label: "Primary" },
+  { color: "#E38C9D", label: "Pink" },
+  { color: "#B69BCB", label: "Purple" },
+  { color: "#E8A65D", label: "Orange" },
+  { color: "#add6fa", label: "Blue", border: true },
 ];
 
 const defaultWallpapers: WallpaperFile[] = [
@@ -36,6 +47,174 @@ const defaultWallpapers: WallpaperFile[] = [
   { id: "default-l87z7l", name: "Morning light", preview: defaultWallpaperTwo },
   { id: "default-yqxzqx", name: "Deep blue", preview: defaultWallpaperThree },
 ];
+
+const EMOJIS = ["📚", "💪", "🇯🇵", "🚫", "🧘", "🏃", "💧", "🥗", "🌙", "☀️", "🎯", "📝", "🎨", "🎵", "🌱", "✨"];
+const HABIT_COLORS = ["#94c7a4", "#6bb3d6", "#d6a66b", "#d66b6b", "#b36bd6", "#6bd6b3", "#d68b6b", "#6bd68b", "#8b6bd6", "#d66bd6", "#6bd6d6", "#d6d66b"];
+
+const formatLocalDate = (date: Date): string => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+};
+
+const parseLocalDate = (dateStr: string): Date => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (y && m && d) {
+    return new Date(y, m - 1, d);
+  }
+  return new Date(dateStr);
+};
+
+const createId = (): string =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+
+const getStreakCount = (tracking: Record<string, "done" | "missed" | "upcoming">): number => {
+  let streak = 0;
+  const today = new Date();
+  for (let i = 0; i < 365; i++) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    const status = tracking[formatLocalDate(d)];
+    if (status === "done") {
+      streak++;
+    } else if (i === 0 && (status === "upcoming" || status === undefined)) {
+      // Today not logged yet does not break yesterday's streak.
+      continue;
+    } else {
+      break;
+    }
+  }
+  return streak;
+};
+
+const getBestStreak = (tracking: Record<string, "done" | "missed" | "upcoming">): number => {
+  const doneDates = Object.entries(tracking)
+    .filter(([, status]) => status === "done")
+    .map(([dateStr]) => dateStr)
+    .sort();
+  if (doneDates.length === 0) return 0;
+
+  let best = 1;
+  let current = 1;
+  for (let i = 1; i < doneDates.length; i++) {
+    const prev = parseLocalDate(doneDates[i - 1]!);
+    const curr = parseLocalDate(doneDates[i]!);
+    const diffDays = Math.round(
+      (new Date(curr.getFullYear(), curr.getMonth(), curr.getDate()).getTime() -
+        new Date(prev.getFullYear(), prev.getMonth(), prev.getDate()).getTime()) /
+        (24 * 60 * 60 * 1000)
+    );
+    if (diffDays === 1) {
+      current++;
+      if (current > best) best = current;
+    } else if (diffDays > 1) {
+      current = 1;
+    }
+  }
+  return best;
+};
+
+const getTrackedDaysCount = (tracking: Record<string, "done" | "missed" | "upcoming">): number =>
+  Object.values(tracking).filter((s) => s === "done" || s === "missed").length;
+
+const getCompletionRate = (tracking: Record<string, "done" | "missed" | "upcoming">): number => {
+  const total = getTrackedDaysCount(tracking);
+  if (total === 0) return 0;
+  const done = Object.values(tracking).filter((s) => s === "done").length;
+  return Math.round((done / total) * 100);
+};
+
+const getExtensionVersion = (): string => {
+  try {
+    const version = browser.runtime?.getManifest?.()?.version;
+    return typeof version === "string" && version.trim() ? version.trim() : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const isValidHabitStatus = (value: unknown): value is "done" | "missed" | "upcoming" =>
+  value === "done" || value === "missed" || value === "upcoming";
+
+const isValidTodoGroups = (value: unknown): value is TodoGroup[] => {
+  if (!Array.isArray(value)) return false;
+  return value.every((group) => {
+    if (!isRecord(group)) return false;
+    if (typeof group.id !== "string" || typeof group.name !== "string" || !Array.isArray(group.todos)) {
+      return false;
+    }
+    return group.todos.every((todo) => {
+      if (!isRecord(todo)) return false;
+      return (
+        typeof todo.id === "string" &&
+        typeof todo.text === "string" &&
+        typeof todo.completed === "boolean"
+      );
+    });
+  });
+};
+
+const isValidHabits = (value: unknown): value is Habit[] => {
+  if (!Array.isArray(value)) return false;
+  return value.every((habit) => {
+    if (!isRecord(habit)) return false;
+    if (
+      typeof habit.id !== "string" ||
+      typeof habit.name !== "string" ||
+      typeof habit.emoji !== "string" ||
+      typeof habit.color !== "string" ||
+      !isRecord(habit.tracking)
+    ) {
+      return false;
+    }
+    return Object.values(habit.tracking).every(isValidHabitStatus);
+  });
+};
+
+const isValidNavbarPosition = (value: unknown): value is NavbarPosition =>
+  value === "bottom-center" || value === "left" || value === "right";
+
+const isValidFontFamily = (value: unknown): value is AppFontFamily =>
+  value === "Inter" || value === "System" || value === "Serif" || value === "Mono";
+
+const isValidFontSize = (value: unknown): value is AppFontSize =>
+  value === "Small" || value === "Medium" || value === "Large";
+
+const readStoredPlan = (userId?: string): string | null => {
+  if (!userId) return null;
+  try {
+    const raw = localStorage.getItem(userStorageKey(userId, "halberd_onboarding_preferences"));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed) || typeof parsed.plan !== "string") return null;
+    const trimmed = parsed.plan.trim();
+    if (!trimmed) return null;
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  } catch {
+    return null;
+  }
+};
+
+const readLocalProfileOverride = (userId?: string): { name?: string; phone?: string } => {
+  if (!userId) return {};
+  try {
+    const raw = localStorage.getItem(userStorageKey(userId, "halberd_profile_override"));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return {};
+    return {
+      name: typeof parsed.name === "string" ? parsed.name : undefined,
+      phone: typeof parsed.phone === "string" ? parsed.phone : undefined,
+    };
+  } catch {
+    return {};
+  }
+};
 
 interface WeeklyGoal {
   id: string;
@@ -47,18 +226,24 @@ interface WeeklyGoal {
   completed: boolean;
 }
 
-export default function Settings() {
+export interface SettingsProps {
+  onClose?: () => void;
+}
+
+export default function Settings({ onClose }: SettingsProps) {
   const { user, signOut } = useAuth();
   const [activeNav, setActiveNav] = useState("wallpaper");
-  const [theme, setTheme] = useState("light");
-  const [fontFamily, setFontFamily] = useState("Inter");
-  const [fontSize, setFontSize] = useState("Medium");
-  const [blur, setBlur] = useState(16);
-  const [transparency, setTransparency] = useState(95);
-  const [selectedAccent, setSelectedAccent] = useState("#486551");
+  const extensionVersion = getExtensionVersion();
 
-  // Wallpaper state from context
+  // Wallpaper, appearance, layout, and workspace state from context
   const { 
+    appearance,
+    updateAppearance,
+    navbarPosition,
+    setNavbarPosition,
+    liveWallpaper,
+    setLiveWallpaper,
+    resetPreferences,
     wallpapers, 
     addWallpaper, 
     removeWallpaper, 
@@ -74,7 +259,8 @@ export default function Settings() {
     setSlideshowFolder,
     clearSlideshowFolder,
     nextSlideshowImage,
-    todoGroups, 
+    todoGroups,
+    setTodoGroups,
     addTodoGroup, 
     updateTodoGroupName, 
     deleteTodoGroup, 
@@ -86,68 +272,160 @@ export default function Settings() {
     showCompletedTasks,
     setShowCompletedTasks,
     weeklyGoals,
-    setWeeklyGoals,
     addWeeklyGoal,
     updateWeeklyGoal,
     deleteWeeklyGoal,
     toggleWeeklyGoalComplete,
     habits,
+    setHabits,
     addHabit,
     updateHabit,
     deleteHabit,
+    toggleHabitDate,
   } = useSettings();
-  
-  const [liveWallpaperEnabled, setLiveWallpaperEnabled] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const folderInputRef = useRef<HTMLInputElement>(null);
+  const importBackupInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [wallpaperMessage, setWallpaperMessage] = useState<{ type: "error" | "info"; text: string } | null>(null);
+  const [slideshowMessage, setSlideshowMessage] = useState<{ type: "error" | "info"; text: string } | null>(null);
+  const [confirmClearWallpapers, setConfirmClearWallpapers] = useState(false);
+  const [confirmResetPrefs, setConfirmResetPrefs] = useState(false);
+  const [preferencesFeedback, setPreferencesFeedback] = useState<string | null>(null);
+  const [dataMessage, setDataMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+
+  // Profile state
+  const [localProfile, setLocalProfile] = useState<{ name?: string; phone?: string }>(() =>
+    readLocalProfileOverride(user?.id)
+  );
+  const [storedPlan, setStoredPlan] = useState<string | null>(() => readStoredPlan(user?.id));
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState("");
+  const [profilePhoneInput, setProfilePhoneInput] = useState("");
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileMessage, setProfileMessage] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
+
+  useEffect(() => {
+    setLocalProfile(readLocalProfileOverride(user?.id));
+    setStoredPlan(readStoredPlan(user?.id));
+    setEditingProfile(false);
+    setProfileMessage(null);
+  }, [user?.id]);
 
   /*
    * React does not render the boolean webkitdirectory prop as a DOM
    * attribute, which makes the picker open in normal file mode. Set
-   * the attributes directly so the OS dialog allows picking folders.
+   * the attributes via callback ref so every mount (including after
+   * toggling slideshow on or switching tabs) allows picking folders.
    */
-  useEffect(() => {
-    const folderInput = folderInputRef.current;
-    if (folderInput) {
-      folderInput.setAttribute("webkitdirectory", "");
-      folderInput.setAttribute("directory", "");
+  const setFolderInputNode = useCallback((node: HTMLInputElement | null) => {
+    folderInputRef.current = node;
+    if (node) {
+      node.setAttribute("webkitdirectory", "");
+      node.setAttribute("directory", "");
     }
   }, []);
 
-  // Layout state
-  const [navbarLocation, setNavbarLocation] = useState<"bottom-center" | "left" | "right">("bottom-center");
-
-  // Productivity state
+  // Productivity & Connections state
   const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(new Set());
   const [showNewGroupDialog, setShowNewGroupDialog] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
-const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null>(null);
+  const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null>(null);
+  const [refreshingTasks, setRefreshingTasks] = useState(false);
   const [connectionMessage, setConnectionMessage] = useState<string | null>(null);
+  const [connectionMessageType, setConnectionMessageType] = useState<"success" | "error">("success");
   const [googleTasks, setGoogleTasks] = useState<GoogleTask[]>([]);
   const [connections, setConnections] = useState(() => getGoogleConnection(user?.id));
   const [notificationSettings, setNotificationSettingsLocal] = useState<CalendarNotificationSettings>({
     enabled: false,
     minutesBefore: 10,
   });
+  const [minutesBeforeInput, setMinutesBeforeInput] = useState("10");
+  const [notificationError, setNotificationError] = useState<string | null>(null);
 
   useEffect(() => {
-    void loadNotificationSettings().then(setNotificationSettingsLocal).catch(() => {});
+    let cancelled = false;
+    void loadNotificationSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        setNotificationSettingsLocal(settings);
+        setMinutesBeforeInput(String(settings.minutesBefore));
+      })
+      .catch(() => {
+        if (!cancelled) setNotificationError("Unable to load notification settings.");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [user?.id]);
 
+  useEffect(() => {
+    if (!showNewGroupDialog) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setShowNewGroupDialog(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [showNewGroupDialog]);
+
   const updateNotificationSettings = (updates: Partial<CalendarNotificationSettings>) => {
-    setNotificationSettingsLocal((prev) => {
-      const next = { ...prev, ...updates };
-      void saveNotificationSettings(next);
-      return next;
+    setNotificationError(null);
+    const next = { ...notificationSettings, ...updates };
+    setNotificationSettingsLocal(next);
+    if (updates.minutesBefore !== undefined) {
+      setMinutesBeforeInput(String(next.minutesBefore));
+    }
+    void saveNotificationSettings(next).catch(() => {
+      setNotificationError("Failed to save notification settings. Please try again.");
     });
   };
 
-  useEffect(() => {
-    setConnections(getGoogleConnection(user?.id));
-    if (user?.id && getGoogleConnection(user.id).tasks) {
-      void listGoogleTasks(user.id).then(setGoogleTasks).catch(() => setGoogleTasks([]));
+  const commitMinutesBefore = () => {
+    const parsed = Number(minutesBeforeInput.trim());
+    if (!minutesBeforeInput.trim() || !Number.isFinite(parsed)) {
+      setMinutesBeforeInput(String(notificationSettings.minutesBefore));
+      return;
     }
+    const clamped = Math.min(240, Math.max(1, Math.round(parsed)));
+    setMinutesBeforeInput(String(clamped));
+    if (clamped !== notificationSettings.minutesBefore) {
+      updateNotificationSettings({ minutesBefore: clamped });
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    const nextConnections = getGoogleConnection(user?.id);
+    setConnections(nextConnections);
+    if (user?.id && nextConnections.tasks) {
+      void listGoogleTasks(user.id)
+        .then((tasks) => {
+          if (!cancelled) setGoogleTasks(tasks);
+        })
+        .catch(() => {
+          if (!cancelled) setGoogleTasks([]);
+        });
+    } else {
+      setGoogleTasks([]);
+    }
+    return () => {
+      cancelled = true;
+    };
   }, [user?.id]);
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    setSignOutError(null);
+    try {
+      await signOut();
+    } catch (error) {
+      setSignOutError(error instanceof Error ? error.message : "Unable to sign out. Please try again.");
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   const connectService = async (service: "calendar" | "tasks") => {
     if (!user) return;
@@ -156,10 +434,23 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     try {
       await connectGoogle(user.id, service);
       setConnections(getGoogleConnection(user.id));
-      if (service === "tasks") window.dispatchEvent(new Event("halberd-google-tasks-connected"));
-      if (service === "tasks") setGoogleTasks(await listGoogleTasks(user.id));
+      if (service === "calendar") {
+        window.dispatchEvent(new Event("halberd-google-calendar-connected"));
+      }
+      if (service === "tasks") {
+        window.dispatchEvent(new Event("halberd-google-tasks-connected"));
+        try {
+          setGoogleTasks(await listGoogleTasks(user.id));
+        } catch {
+          setConnectionMessageType("error");
+          setConnectionMessage("Google Tasks connected, but tasks could not be loaded.");
+          return;
+        }
+      }
+      setConnectionMessageType("success");
       setConnectionMessage(`${service === "calendar" ? "Google Calendar" : "Google Tasks"} connected.`);
     } catch (error) {
+      setConnectionMessageType("error");
       setConnectionMessage(error instanceof Error ? error.message : "Unable to connect Google.");
     } finally {
       setConnectionBusy(null);
@@ -173,15 +464,37 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     try {
       await removeGoogleConnection(user.id, service);
       setConnections(getGoogleConnection(user.id));
+      if (service === "calendar") {
+        window.dispatchEvent(new Event("halberd-google-calendar-disconnected"));
+      }
       if (service === "tasks") {
         setGoogleTasks([]);
         window.dispatchEvent(new Event("halberd-google-tasks-disconnected"));
       }
+      setConnectionMessageType("success");
       setConnectionMessage(`${service === "calendar" ? "Google Calendar" : "Google Tasks"} disconnected.`);
     } catch (error) {
+      setConnectionMessageType("error");
       setConnectionMessage(error instanceof Error ? error.message : "Unable to remove the Google connection.");
     } finally {
       setConnectionBusy(null);
+    }
+  };
+
+  const refreshGoogleTasks = async () => {
+    if (!user || !connections.tasks) return;
+    setRefreshingTasks(true);
+    setConnectionMessage(null);
+    try {
+      const tasks = await listGoogleTasks(user.id);
+      setGoogleTasks(tasks);
+      setConnectionMessageType("success");
+      setConnectionMessage(`Google Tasks refreshed (${tasks.length} task${tasks.length !== 1 ? "s" : ""}).`);
+    } catch (error) {
+      setConnectionMessageType("error");
+      setConnectionMessage(error instanceof Error ? error.message : "Unable to refresh Google Tasks.");
+    } finally {
+      setRefreshingTasks(false);
     }
   };
 
@@ -189,7 +502,13 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     if (!user) return;
     const next = { ...task, status: task.status === "completed" ? "needsAction" : "completed" } as GoogleTask;
     setGoogleTasks((items) => items.map((item) => item.id === task.id && item.listId === task.listId ? next : item));
-    try { await updateGoogleTask(user.id, next); } catch { setGoogleTasks((items) => items.map((item) => item.id === task.id && item.listId === task.listId ? task : item)); }
+    try {
+      await updateGoogleTask(user.id, next);
+    } catch (error) {
+      setGoogleTasks((items) => items.map((item) => item.id === task.id && item.listId === task.listId ? task : item));
+      setConnectionMessageType("error");
+      setConnectionMessage(error instanceof Error ? error.message : "Unable to update the Google task.");
+    }
   };
 
   const toggleGroupExpand = (groupId: string) => {
@@ -208,7 +527,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [newGoalName, setNewGoalName] = useState("");
   const [newGoalTargetHours, setNewGoalTargetHours] = useState(10);
-  const [newGoalStartDate, setNewGoalStartDate] = useState<string>(() => new Date().toISOString().split("T")[0] ?? "");
+  const [newGoalStartDate, setNewGoalStartDate] = useState<string>(() => formatLocalDate(new Date()));
 
   // Habit Tracker state
   const [expandedHabitIds, setExpandedHabitIds] = useState<Set<string>>(new Set());
@@ -249,48 +568,395 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     setEditingHabitId(habit.id);
     setEditHabitName(habit.name);
     setEditHabitEmoji(habit.emoji);
-    setEditHabitColor(habit.color);
+    setEditHabitColor(habit.color || "#94c7a4");
+    setExpandedHabitIds((prev) => {
+      const next = new Set(prev);
+      next.add(habit.id);
+      return next;
+    });
   };
 
-  const EMOJIS = ["📚", "💪", "🇯🇵", "🚫", "🧘", "🏃", "💧", "🥗", "🌙", "☀️", "🎯", "📝", "🎨", "🎵", "🌱", "✨"];
-  const HABIT_COLORS = ["#94c7a4", "#6bb3d6", "#d6a66b", "#d66b6b", "#b36bd6", "#6bd6b3", "#d68b6b", "#6bd68b", "#8b6bd6", "#d66bd6", "#6bd6d6", "#d6d66b"];
+  const handleDeleteHabit = (id: string) => {
+    deleteHabit(id);
+    if (editingHabitId === id) setEditingHabitId(null);
+    setExpandedHabitIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  };
 
-  const getStreakCount = (tracking: Record<string, "done" | "missed" | "upcoming">): number => {
-    let streak = 0;
-    const today = new Date();
-    for (let i = 0; i < 365; i++) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split("T")[0]!;
-      const status = tracking[dateStr];
-      if (status === "done") streak++;
-      else if (status === "missed" || status === "upcoming") break;
+  const cancelAddHabit = () => {
+    setShowAddHabit(false);
+    setNewHabitName("");
+    setNewHabitEmoji("📚");
+    setNewHabitColor("#94c7a4");
+  };
+
+  const switchNav = (id: string) => {
+    setActiveNav(id);
+    setConfirmClearWallpapers(false);
+    setConfirmResetPrefs(false);
+    setPreferencesFeedback(null);
+    setDataMessage(null);
+    setSignOutError(null);
+    if (id !== "profile") {
+      setEditingProfile(false);
+      setProfileMessage(null);
     }
-    return streak;
   };
 
-  const getCompletionRate = (tracking: Record<string, "done" | "missed" | "upcoming">): number => {
-    const total = Object.values(tracking).filter((s) => s !== "upcoming").length;
-    if (total === 0) return 0;
-    const done = Object.values(tracking).filter((s) => s === "done").length;
-    return Math.round((done / total) * 100);
+  const handleConfirmResetPreferences = () => {
+    resetPreferences();
+    setConfirmResetPrefs(false);
+    setPreferencesFeedback("Preferences reset to defaults.");
+  };
+
+  const handleExportBackup = () => {
+    setDataMessage(null);
+    try {
+      let onboardingPreferences: unknown = null;
+      if (user) {
+        const rawOnboarding = localStorage.getItem(userStorageKey(user.id, "halberd_onboarding_preferences"));
+        if (rawOnboarding) {
+          try {
+            onboardingPreferences = JSON.parse(rawOnboarding);
+          } catch {
+            onboardingPreferences = null;
+          }
+        }
+      }
+      const payload = {
+        schema: "halberd-backup",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        appVersion: extensionVersion,
+        preferences: {
+          appearance,
+          navbarPosition,
+          liveWallpaper,
+          wallpaperBlur,
+          wallpaperDarkness,
+          showTodoListInHome,
+          showCompletedTasks,
+          activeWallpaper,
+        },
+        habits,
+        todoGroups,
+        localSettings: {
+          notificationSettings,
+          onboardingPreferences,
+        },
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `halberd-backup-${formatLocalDate(new Date())}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setDataMessage({ type: "success", text: "Backup exported as JSON." });
+    } catch (error) {
+      setDataMessage({
+        type: "error",
+        text: error instanceof Error ? `Export failed: ${error.message}` : "Unable to export backup.",
+      });
+    }
+  };
+
+  const handleImportBackupFile = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setDataMessage(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        if (typeof reader.result !== "string") {
+          setDataMessage({ type: "error", text: "Could not read backup file." });
+          return;
+        }
+        const parsed = JSON.parse(reader.result) as unknown;
+        if (!isRecord(parsed)) {
+          setDataMessage({ type: "error", text: "Invalid backup format: expected a JSON object." });
+          return;
+        }
+
+        // Validate all sections before applying any state mutation (atomic import).
+        let nextAppearancePatch: Partial<AppearanceSettings> | null = null;
+        let nextNavbarPosition: NavbarPosition | undefined;
+        let nextLiveWallpaper: boolean | undefined;
+        let nextWallpaperBlur: number | undefined;
+        let nextWallpaperDarkness: number | undefined;
+        let nextShowTodoListInHome: boolean | undefined;
+        let nextShowCompletedTasks: boolean | undefined;
+        let nextActiveWallpaper: string | null | undefined;
+        let nextHabits: Habit[] | undefined;
+        let nextTodoGroups: TodoGroup[] | undefined;
+        let nextNotifications: CalendarNotificationSettings | undefined;
+        let nextOnboardingPrefs: Record<string, unknown> | undefined;
+
+        if (parsed.habits !== undefined) {
+          if (!isValidHabits(parsed.habits)) {
+            setDataMessage({ type: "error", text: "Invalid habits data in backup file." });
+            return;
+          }
+          nextHabits = parsed.habits;
+        }
+
+        if (parsed.todoGroups !== undefined) {
+          if (!isValidTodoGroups(parsed.todoGroups)) {
+            setDataMessage({ type: "error", text: "Invalid todo groups data in backup file." });
+            return;
+          }
+          nextTodoGroups = parsed.todoGroups;
+        }
+
+        if (isRecord(parsed.preferences)) {
+          const prefs = parsed.preferences;
+          if (isRecord(prefs.appearance)) {
+            const rawAppearance = prefs.appearance;
+            const patch: Partial<AppearanceSettings> = {};
+            if (rawAppearance.theme === "light" || rawAppearance.theme === "dark") {
+              patch.theme = rawAppearance.theme;
+            }
+            if (typeof rawAppearance.accentColor === "string" && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(rawAppearance.accentColor.trim())) {
+              patch.accentColor = rawAppearance.accentColor.trim();
+            }
+            if (isValidFontFamily(rawAppearance.fontFamily)) {
+              patch.fontFamily = rawAppearance.fontFamily;
+            }
+            if (isValidFontSize(rawAppearance.fontSize)) {
+              patch.fontSize = rawAppearance.fontSize;
+            }
+            if (typeof rawAppearance.panelBlur === "number" && Number.isFinite(rawAppearance.panelBlur)) {
+              patch.panelBlur = rawAppearance.panelBlur;
+            }
+            if (typeof rawAppearance.panelOpacity === "number" && Number.isFinite(rawAppearance.panelOpacity)) {
+              patch.panelOpacity = rawAppearance.panelOpacity;
+            }
+            if (Object.keys(patch).length > 0) {
+              nextAppearancePatch = patch;
+            }
+          }
+          if (isValidNavbarPosition(prefs.navbarPosition)) {
+            nextNavbarPosition = prefs.navbarPosition;
+          }
+          if (typeof prefs.liveWallpaper === "boolean") {
+            nextLiveWallpaper = prefs.liveWallpaper;
+          }
+          if (typeof prefs.wallpaperBlur === "number" && Number.isFinite(prefs.wallpaperBlur)) {
+            nextWallpaperBlur = Math.min(24, Math.max(0, Math.round(prefs.wallpaperBlur)));
+          }
+          if (typeof prefs.wallpaperDarkness === "number" && Number.isFinite(prefs.wallpaperDarkness)) {
+            nextWallpaperDarkness = Math.min(70, Math.max(0, Math.round(prefs.wallpaperDarkness)));
+          }
+          if (typeof prefs.showTodoListInHome === "boolean") {
+            nextShowTodoListInHome = prefs.showTodoListInHome;
+          }
+          if (typeof prefs.showCompletedTasks === "boolean") {
+            nextShowCompletedTasks = prefs.showCompletedTasks;
+          }
+          if (prefs.activeWallpaper === null || typeof prefs.activeWallpaper === "string") {
+            nextActiveWallpaper = prefs.activeWallpaper;
+          }
+        }
+
+        if (isRecord(parsed.localSettings)) {
+          const notif = parsed.localSettings.notificationSettings;
+          if (isRecord(notif) && typeof notif.enabled === "boolean" && typeof notif.minutesBefore === "number" && Number.isFinite(notif.minutesBefore)) {
+            nextNotifications = {
+              enabled: notif.enabled,
+              minutesBefore: Math.min(240, Math.max(1, Math.round(notif.minutesBefore))),
+            };
+          }
+          const onboarding = parsed.localSettings.onboardingPreferences;
+          if (user && isRecord(onboarding)) {
+            nextOnboardingPrefs = onboarding;
+          }
+        }
+
+        const restored: string[] = [];
+
+        if (nextAppearancePatch) {
+          updateAppearance(nextAppearancePatch);
+          restored.push("appearance");
+        }
+        if (nextNavbarPosition !== undefined) {
+          setNavbarPosition(nextNavbarPosition);
+          restored.push("layout");
+        }
+        if (nextLiveWallpaper !== undefined) {
+          setLiveWallpaper(nextLiveWallpaper);
+          restored.push("live wallpaper");
+        }
+        if (nextWallpaperBlur !== undefined) {
+          setWallpaperBlur(nextWallpaperBlur);
+        }
+        if (nextWallpaperDarkness !== undefined) {
+          setWallpaperDarkness(nextWallpaperDarkness);
+        }
+        if (nextShowTodoListInHome !== undefined) {
+          setShowTodoListInHome(nextShowTodoListInHome);
+        }
+        if (nextShowCompletedTasks !== undefined) {
+          setShowCompletedTasks(nextShowCompletedTasks);
+        }
+        if (nextActiveWallpaper !== undefined) {
+          setActiveWallpaper(nextActiveWallpaper);
+        }
+        if (nextHabits !== undefined) {
+          setHabits(nextHabits);
+          restored.push(`${nextHabits.length} habit${nextHabits.length !== 1 ? "s" : ""}`);
+        }
+        if (nextTodoGroups !== undefined) {
+          setTodoGroups(nextTodoGroups);
+          restored.push(`${nextTodoGroups.length} todo group${nextTodoGroups.length !== 1 ? "s" : ""}`);
+        }
+        if (nextNotifications !== undefined) {
+          updateNotificationSettings(nextNotifications);
+          restored.push("notifications");
+        }
+        if (user && nextOnboardingPrefs !== undefined) {
+          localStorage.setItem(userStorageKey(user.id, "halberd_onboarding_preferences"), JSON.stringify(nextOnboardingPrefs));
+          setStoredPlan(readStoredPlan(user.id));
+        }
+
+        if (restored.length === 0) {
+          setDataMessage({ type: "error", text: "No recognizable Halberd backup data found in that file." });
+          return;
+        }
+        setDataMessage({ type: "success", text: `Restored ${restored.join(", ")}.` });
+      } catch {
+        setDataMessage({ type: "error", text: "Invalid JSON file. Please select a valid Halberd backup." });
+      }
+    };
+    reader.onerror = () => {
+      setDataMessage({ type: "error", text: "Failed to read the selected backup file." });
+    };
+    reader.readAsText(file);
+  };
+
+  const handleRestartOnboarding = () => {
+    if (user) {
+      localStorage.removeItem(userStorageKey(user.id, "halberd_onboarding_complete"));
+    }
+    window.dispatchEvent(new Event("halberd-restart-onboarding"));
+    setDataMessage({ type: "success", text: "Restarting onboarding..." });
+  };
+
+  const displayName =
+    localProfile.name?.trim() ||
+    (typeof user?.user_metadata?.name === "string" && user.user_metadata.name.trim()) ||
+    (typeof user?.user_metadata?.full_name === "string" && user.user_metadata.full_name.trim()) ||
+    "";
+
+  const displayPhone =
+    localProfile.phone !== undefined
+      ? localProfile.phone.trim()
+      : (typeof user?.user_metadata?.phone === "string" && user.user_metadata.phone.trim()) || "";
+
+  const startEditingProfile = () => {
+    setProfileNameInput(displayName);
+    setProfilePhoneInput(displayPhone);
+    setProfileMessage(null);
+    setEditingProfile(true);
+  };
+
+  const cancelEditingProfile = () => {
+    setEditingProfile(false);
+    setProfileMessage(null);
+  };
+
+  const saveProfile = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const trimmedName = profileNameInput.trim();
+    const trimmedPhone = profilePhoneInput.trim();
+
+    if (!trimmedName) {
+      setProfileMessage({ type: "error", text: "Please enter your name." });
+      return;
+    }
+    if (trimmedName.length > 80) {
+      setProfileMessage({ type: "error", text: "Name must be 80 characters or fewer." });
+      return;
+    }
+    if (trimmedPhone && (trimmedPhone.length > 32 || !/^[+\d\s\-()]+$/.test(trimmedPhone))) {
+      setProfileMessage({ type: "error", text: "Please enter a valid phone number." });
+      return;
+    }
+
+    setProfileSaving(true);
+    setProfileMessage(null);
+    try {
+      if (supabase && user) {
+        const { error: profileError } = await supabase
+          .from("profiles")
+          .upsert({ id: user.id, name: trimmedName, phone: trimmedPhone });
+        if (profileError) throw new Error(profileError.message);
+
+        const { error: authUpdateError } = await supabase.auth.updateUser({
+          data: { name: trimmedName, phone: trimmedPhone },
+        });
+        if (authUpdateError) throw new Error(authUpdateError.message);
+
+        const nextLocal = { name: trimmedName, phone: trimmedPhone };
+        localStorage.setItem(userStorageKey(user.id, "halberd_profile_override"), JSON.stringify(nextLocal));
+        setLocalProfile(nextLocal);
+        setEditingProfile(false);
+        setProfileMessage({ type: "success", text: "Profile updated." });
+      } else if (user) {
+        const nextLocal = { name: trimmedName, phone: trimmedPhone };
+        localStorage.setItem(userStorageKey(user.id, "halberd_profile_override"), JSON.stringify(nextLocal));
+        setLocalProfile(nextLocal);
+        setEditingProfile(false);
+        setProfileMessage({ type: "info", text: "Saved locally (Supabase is not configured)." });
+      } else {
+        setProfileMessage({ type: "error", text: "You must be signed in to update your profile." });
+      }
+    } catch (error) {
+      setProfileMessage({
+        type: "error",
+        text: error instanceof Error ? error.message : "Unable to update profile. Please try again.",
+      });
+    } finally {
+      setProfileSaving(false);
+    }
   };
 
   // Handle file upload for wallpapers
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (!files) return;
+    if (!files || files.length === 0) return;
 
-    Array.from(files).forEach((file) => {
-      if (!file.type.startsWith("image/")) return;
+    const selected = Array.from(files);
+    const imageFiles = selected.filter((file) => file.type.startsWith("image/"));
+    const skippedCount = selected.length - imageFiles.length;
 
+    if (imageFiles.length === 0) {
+      setWallpaperMessage({ type: "error", text: "Please select valid image files." });
+      if (e.target) e.target.value = "";
+      return;
+    }
+
+    setWallpaperMessage(
+      skippedCount > 0
+        ? { type: "info", text: `Skipped ${skippedCount} non-image file${skippedCount !== 1 ? "s" : ""}.` }
+        : null
+    );
+
+    imageFiles.forEach((file) => {
       const reader = new FileReader();
       reader.onload = (event) => {
         try {
           const result = event.target?.result;
           if (typeof result === "string") {
             const newWallpaper: WallpaperFile = {
-              id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+              id: createId(),
               name: file.name,
               preview: result,
             };
@@ -298,10 +964,12 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
           }
         } catch (err) {
           console.error("Failed to add wallpaper:", err);
+          setWallpaperMessage({ type: "error", text: `Failed to add "${file.name}".` });
         }
       };
       reader.onerror = () => {
         console.error("FileReader error:", reader.error);
+        setWallpaperMessage({ type: "error", text: `Failed to read "${file.name}".` });
       };
       reader.readAsDataURL(file);
     });
@@ -319,9 +987,6 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
   };
 
   const selectDefaultWallpaper = (wallpaper: WallpaperFile) => {
-    if (!wallpapers.some((item) => item.id === wallpaper.id)) {
-      addWallpaper(wallpaper);
-    }
     setActiveWallpaper(wallpaper.id);
     if (user) localStorage.setItem(userStorageKey(user.id, "activeWallpaper"), JSON.stringify(wallpaper.id));
   };
@@ -331,34 +996,55 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
-    const imageFiles = Array.from(files).filter(file => file.type.startsWith("image/"));
+    const imageFiles = Array.from(files).filter((file) => file.type.startsWith("image/"));
     if (imageFiles.length === 0) {
+      setSlideshowMessage({ type: "error", text: "No supported image files were found in that folder." });
       if (e.target) e.target.value = "";
       return;
     }
 
+    setSlideshowMessage(null);
     // Folder name comes from the shared root of the selected paths
     const firstPath = imageFiles[0]?.webkitRelativePath || "";
     const folderName = firstPath.split("/")[0] || "Selected Folder";
 
-    const readPromises = imageFiles.map(file => new Promise<{ name: string; data: string }>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const result = event.target?.result;
-        if (typeof result === "string") {
-          resolve({ name: file.name, data: result });
-        } else {
-          reject(new Error(`Failed to read ${file.name}`));
-        }
-      };
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(file);
-    }));
+    const readPromises = imageFiles.map(
+      (file) =>
+        new Promise<{ name: string; data: string }>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = (event) => {
+            const result = event.target?.result;
+            if (typeof result === "string") {
+              resolve({ name: file.name, data: result });
+            } else {
+              reject(new Error(`Failed to read ${file.name}`));
+            }
+          };
+          reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+          reader.readAsDataURL(file);
+        })
+    );
 
-    Promise.all(readPromises).then((images) => {
+    void Promise.allSettled(readPromises).then((results) => {
+      const images = results
+        .filter((result): result is PromiseFulfilledResult<{ name: string; data: string }> => result.status === "fulfilled")
+        .map((result) => result.value);
+      const failedCount = results.length - images.length;
+
+      if (images.length === 0) {
+        setSlideshowMessage({ type: "error", text: "Could not read any images from the selected folder." });
+        return;
+      }
+
       // Slideshow images stay separate from normal wallpapers
       setSlideshowFolder(folderName, images);
-    }).catch(err => console.error("Failed to read folder images:", err));
+      if (failedCount > 0) {
+        setSlideshowMessage({
+          type: "info",
+          text: `Loaded ${images.length} image${images.length !== 1 ? "s" : ""}. ${failedCount} file${failedCount !== 1 ? "s" : ""} could not be read.`,
+        });
+      }
+    });
 
     // Reset input value
     if (e.target) e.target.value = "";
@@ -367,15 +1053,16 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
   // Goals functions
   const handleAddWeeklyGoal = () => {
     if (!newGoalName.trim()) return;
-    const fallbackDate = new Date().toISOString().split("T")[0] ?? "";
+    const fallbackDate = formatLocalDate(new Date());
     const startDate = newGoalStartDate || fallbackDate;
+    const startLocal = parseLocalDate(startDate);
+    const endLocal = new Date(startLocal.getFullYear(), startLocal.getMonth(), startLocal.getDate() + 6);
+    const safeTargetHours = Number.isFinite(newGoalTargetHours) ? Math.min(100, Math.max(1, newGoalTargetHours)) : 10;
     const goalData: Omit<WeeklyGoal, "id"> = {
-      name: newGoalName,
-      targetHours: newGoalTargetHours,
+      name: newGoalName.trim(),
+      targetHours: safeTargetHours,
       startDate,
-      endDate: new Date(new Date(startDate).getTime() + 6 * 24 * 60 * 60 * 1000)
-        .toISOString()
-        .split("T")[0] ?? "",
+      endDate: formatLocalDate(endLocal),
       sessions: [],
       completed: false,
     };
@@ -404,11 +1091,12 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
     setShowAddGoalForm(false);
     setNewGoalName("");
     setNewGoalTargetHours(10);
-    setNewGoalStartDate(new Date().toISOString().split("T")[0] ?? "");
+    setNewGoalStartDate(formatLocalDate(new Date()));
   };
 
   const formatDate = (dateStr: string) => {
-    const date = new Date(dateStr);
+    const date = parseLocalDate(dateStr);
+    if (Number.isNaN(date.getTime())) return dateStr;
     return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
   };
 
@@ -425,17 +1113,47 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
         <div className="workspace-surface workspace-settings settings-panel w-full flex flex-col md:flex-row overflow-hidden relative">
           <div className="settings-mobile-header md:hidden">
             <h1 className="section-heading text-on-surface">Settings</h1>
-            <button
-              type="button"
-              aria-disabled="true"
-              aria-label="Close settings unavailable"
-              title="Closing settings is not available yet"
-              onClick={(event) => event.preventDefault()}
-              className="control-unavailable icon-button"
-            >
-              <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
-            </button>
+            {onClose ? (
+              <button
+                type="button"
+                aria-label="Close settings"
+                title="Close settings"
+                onClick={onClose}
+                className="icon-button text-text-secondary hover:text-on-surface transition-colors"
+              >
+                <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-disabled="true"
+                aria-label="Close settings unavailable"
+                title="Closing settings is not available in this view"
+                onClick={(event) => event.preventDefault()}
+                className="control-unavailable icon-button"
+              >
+                <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
+              </button>
+            )}
           </div>
+          <nav className="settings-mobile-nav md:hidden" aria-label="Settings sections">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => switchNav(item.id)}
+                aria-current={activeNav === item.id ? "page" : undefined}
+                className={`settings-mobile-nav-item label-copy ${
+                  activeNav === item.id
+                    ? "settings-mobile-nav-item--active"
+                    : "settings-mobile-nav-item--inactive"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">{item.icon}</span>
+                {item.label}
+              </button>
+            ))}
+          </nav>
           <aside className="settings-sidebar hidden md:flex">
             <div className="settings-sidebar-inner">
               <h2 className="section-heading text-text-primary">Settings</h2>
@@ -444,7 +1162,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActiveNav(item.id)}
+                    onClick={() => switchNav(item.id)}
                     aria-current={activeNav === item.id ? "page" : undefined}
                     className={`settings-nav-item text-body-main ${
                       activeNav === item.id
@@ -461,22 +1179,40 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
           </aside>
           <section className="settings-content">
             <div className="settings-content-inner">
+              {onClose && (
+                <div className="hidden md:flex justify-end mb-2">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    aria-label="Close settings"
+                    title="Close settings"
+                    className="icon-button text-text-secondary hover:text-on-surface hover:bg-surface-container rounded-full p-1.5 transition-colors"
+                  >
+                    <span className="material-symbols-outlined icon-action" aria-hidden="true">close</span>
+                  </button>
+                </div>
+              )}
               {/* Appearance Tab */}
               {activeNav === "appearance" && (
                 <>
-                  <h3 className="page-title text-on-surface settings-page-heading hidden md:block">Appearance</h3>
+                  <div className="hidden md:flex items-center justify-between gap-4 settings-page-heading">
+                    <h3 className="page-title text-on-surface">Appearance</h3>
+                    <span className="label-copy text-primary inline-flex items-center gap-1.5 shrink-0">
+                      <span className="material-symbols-outlined text-[15px]" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">check_circle</span>
+                      Applied live
+                    </span>
+                  </div>
                   <div className="settings-sections">
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Theme</h4>
-                      <p className="label-copy settings-preview-note">Preview only. Theme switching is not enabled yet.</p>
                       <div className="settings-theme-options">
                         <label className="settings-theme-option group">
                           <input
                             type="radio"
                             name="theme"
                             value="light"
-                            checked={theme === "light"}
-                            onChange={(e) => setTheme(e.target.value)}
+                            checked={appearance.theme === "light"}
+                            onChange={() => updateAppearance({ theme: "light" })}
                             className="peer sr-only"
                           />
                           <div className="settings-theme-preview settings-theme-preview--light peer-checked:border-primary group-hover:border-outline-variant">
@@ -485,15 +1221,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                               <div className="w-2/3 h-2 bg-surface-container-highest rounded" />
                             </div>
                           </div>
-                          <span className="block mt-2 label-copy text-center text-text-secondary peer-checked:text-primary peer-checked:font-medium">Light preview</span>
+                          <span className="block mt-2 label-copy text-center text-text-secondary peer-checked:text-primary peer-checked:font-medium">Light</span>
                         </label>
                         <label className="settings-theme-option group">
                           <input
                             type="radio"
                             name="theme"
                             value="dark"
-                            checked={theme === "dark"}
-                            onChange={(e) => setTheme(e.target.value)}
+                            checked={appearance.theme === "dark"}
+                            onChange={() => updateAppearance({ theme: "dark" })}
                             className="peer sr-only"
                           />
                           <div className="settings-theme-preview settings-theme-preview--dark peer-checked:border-primary group-hover:border-outline-variant">
@@ -502,54 +1238,76 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                               <div className="w-2/3 h-2 bg-[#555756] rounded" />
                             </div>
                           </div>
-                          <span className="block mt-2 label-copy text-center text-text-secondary peer-checked:text-primary peer-checked:font-medium">Dark preview</span>
+                          <span className="block mt-2 label-copy text-center text-text-secondary peer-checked:text-primary peer-checked:font-medium">Dark</span>
                         </label>
                       </div>
                     </div>
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Accent Color</h4>
+                      <p className="label-copy text-text-secondary">Used for primary actions, active states, and focus rings.</p>
                       <div className="settings-accent-options">
-                        {accentColors.map((accent, index) => (
-                          <button
-                            key={index}
-                            type="button"
-                            aria-label={`${accent.label} accent color`}
-                            onClick={() => setSelectedAccent(accent.color)}
-                            className={`settings-accent-swatch ${selectedAccent === accent.color ? "settings-accent-swatch--selected" : ""} ${accent.border ? "settings-accent-swatch--bordered" : ""}`}
-                            style={{ backgroundColor: accent.color }}
-                          />
-                        ))}
+                        {accentColors.map((accent) => {
+                          const isSelected = appearance.accentColor.toLowerCase() === accent.color.toLowerCase();
+                          return (
+                            <button
+                              key={accent.color}
+                              type="button"
+                              aria-label={`${accent.label} accent color`}
+                              aria-pressed={isSelected}
+                              title={accent.label}
+                              onClick={() => updateAppearance({ accentColor: accent.color })}
+                              className={`settings-accent-swatch flex items-center justify-center ${isSelected ? "settings-accent-swatch--selected" : ""} ${accent.border ? "settings-accent-swatch--bordered" : ""}`}
+                              style={{ backgroundColor: accent.color }}
+                            >
+                              {isSelected && (
+                                <span
+                                  className="material-symbols-outlined text-[16px]"
+                                  style={{
+                                    color: accent.color.toLowerCase() === "#add6fa" || accent.color.toLowerCase() === "#e8a65d" ? "#1c1f1d" : "#ffffff",
+                                    fontVariationSettings: "'FILL' 1",
+                                  }}
+                                  aria-hidden="true"
+                                >
+                                  check
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Typography</h4>
                       <div className="settings-typography-grid">
                         <div className="settings-field">
-                          <label className="font-label-secondary text-label-secondary text-text-secondary">Font Family</label>
+                          <label htmlFor="settings-font-family" className="font-label-secondary text-label-secondary text-text-secondary">Font Family</label>
                           <div className="settings-select-wrap">
                             <select
-                              value={fontFamily}
-                              onChange={(e) => setFontFamily(e.target.value)}
+                              id="settings-font-family"
+                              value={appearance.fontFamily}
+                              onChange={(e) => updateAppearance({ fontFamily: e.target.value as AppFontFamily })}
                               className="form-control settings-select bg-transparent font-body-main text-body-main text-on-surface appearance-none"
                             >
-                              <option>Inter</option>
-                              <option>SF Pro</option>
-                              <option>Roboto</option>
+                              <option value="Inter">Inter</option>
+                              <option value="System">System</option>
+                              <option value="Serif">Serif</option>
+                              <option value="Mono">Mono</option>
                             </select>
                             <span className="material-symbols-outlined icon-action absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" aria-hidden="true">expand_more</span>
                           </div>
                         </div>
                         <div className="settings-field">
-                          <label className="font-label-secondary text-label-secondary text-text-secondary">Font Size</label>
+                          <label htmlFor="settings-font-size" className="font-label-secondary text-label-secondary text-text-secondary">Font Size</label>
                           <div className="settings-select-wrap">
                             <select
-                              value={fontSize}
-                              onChange={(e) => setFontSize(e.target.value)}
+                              id="settings-font-size"
+                              value={appearance.fontSize}
+                              onChange={(e) => updateAppearance({ fontSize: e.target.value as AppFontSize })}
                               className="form-control settings-select bg-transparent font-body-main text-body-main text-on-surface appearance-none"
                             >
-                              <option>Small</option>
-                              <option>Medium</option>
-                              <option>Large</option>
+                              <option value="Small">Small</option>
+                              <option value="Medium">Medium</option>
+                              <option value="Large">Large</option>
                             </select>
                             <span className="material-symbols-outlined icon-action absolute right-3 top-1/2 -translate-y-1/2 text-text-secondary pointer-events-none" aria-hidden="true">expand_more</span>
                           </div>
@@ -558,34 +1316,77 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                     </div>
                     <div className="settings-section settings-effects-section">
                       <h4 className="section-heading text-text-primary">Interface Effects</h4>
+                      <p className="label-copy text-text-secondary">Applies immediately to translucent panels and surfaces.</p>
                       <div className="settings-slider-group">
                         <div className="flex justify-between items-center">
-                          <label className="font-body-main text-body-main text-on-surface">Background Blur</label>
-                          <span className="font-label-secondary text-label-secondary text-text-secondary">{blur}px</span>
+                          <label htmlFor="appearance-blur-slider" className="font-body-main text-body-main text-on-surface">Panel Blur</label>
+                          <span className="font-label-secondary text-label-secondary text-text-secondary">{appearance.panelBlur}px</span>
                         </div>
                         <input
+                          id="appearance-blur-slider"
                           type="range"
-                          min="0"
-                          max="32"
-                          value={blur}
-                          onChange={(e) => setBlur(Number(e.target.value))}
+                          min={0}
+                          max={32}
+                          value={appearance.panelBlur}
+                          onChange={(e) => updateAppearance({ panelBlur: Number(e.target.value) })}
                           className="settings-slider w-full bg-surface-container-high rounded-full appearance-none cursor-pointer accent-primary"
                         />
                       </div>
                       <div className="settings-slider-group">
                         <div className="flex justify-between items-center">
-                          <label className="font-body-main text-body-main text-on-surface">Panel Transparency</label>
-                          <span className="font-label-secondary text-label-secondary text-text-secondary">{transparency}%</span>
+                          <label htmlFor="appearance-opacity-slider" className="font-body-main text-body-main text-on-surface">Panel Opacity</label>
+                          <span className="font-label-secondary text-label-secondary text-text-secondary">{appearance.panelOpacity}%</span>
                         </div>
                         <input
+                          id="appearance-opacity-slider"
                           type="range"
-                          min="50"
-                          max="100"
-                          value={transparency}
-                          onChange={(e) => setTransparency(Number(e.target.value))}
+                          min={60}
+                          max={100}
+                          value={appearance.panelOpacity}
+                          onChange={(e) => updateAppearance({ panelOpacity: Number(e.target.value) })}
                           className="settings-slider w-full bg-surface-container-high rounded-full appearance-none cursor-pointer accent-primary"
                         />
                       </div>
+                    </div>
+                    <div className="settings-section">
+                      <div className="flex items-center justify-between gap-4 flex-wrap">
+                        <div>
+                          <h4 className="section-heading text-text-primary">Reset Preferences</h4>
+                          <p className="label-copy text-text-secondary">Restore default theme, accent, typography, effects, and layout without deleting your data.</p>
+                        </div>
+                        {confirmResetPrefs ? (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmResetPrefs(false)}
+                              className="button-compact button-secondary font-label-secondary text-label-secondary"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleConfirmResetPreferences}
+                              className="button-compact border border-error bg-error/10 text-error font-label-secondary text-label-secondary hover:bg-error/20"
+                            >
+                              Confirm Reset
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreferencesFeedback(null);
+                              setConfirmResetPrefs(true);
+                            }}
+                            className="button-regular button-regular--outlined font-label-secondary text-label-secondary shrink-0"
+                          >
+                            Reset to defaults
+                          </button>
+                        )}
+                      </div>
+                      {preferencesFeedback && (
+                        <p className="label-copy text-primary mt-2" role="status">{preferencesFeedback}</p>
+                      )}
                     </div>
                   </div>
                 </>
@@ -596,9 +1397,13 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                 <>
                   <h3 className="page-title text-on-surface settings-page-heading hidden md:block">Wallpaper</h3>
                   <div className="settings-sections space-y-section-gap">
+                    {/* Default Wallpapers */}
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Default Wallpapers</h4>
-                      <p className="label-copy text-text-secondary">Choose a backdrop for every new tab.</p>
+                      <p className="label-copy text-text-secondary">
+                        Choose a backdrop for every new tab.
+                        {slideshowSettings.enabled && slideshowSettings.images.length > 0 && " Slideshow is currently active and overrides this selection."}
+                      </p>
                       <div className="wallpaper-preview-grid">
                         {defaultWallpapers.map((wallpaper) => (
                           <button
@@ -611,26 +1416,54 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                           >
                             <img src={wallpaper.preview} alt={wallpaper.name} className="w-full h-full object-cover" />
                             <span className="wallpaper-name-overlay">{wallpaper.name}</span>
-                            {activeWallpaper === wallpaper.id && <span className="absolute top-2 right-2 material-symbols-outlined text-white text-[20px]" style={{ fontVariationSettings: "'FILL' 1" }}>check_circle</span>}
+                            {activeWallpaper === wallpaper.id && (
+                              <span
+                                className="absolute top-2 right-2 material-symbols-outlined text-white text-[20px] drop-shadow"
+                                style={{ fontVariationSettings: "'FILL' 1" }}
+                                aria-hidden="true"
+                              >
+                                check_circle
+                              </span>
+                            )}
                           </button>
                         ))}
                       </div>
                     </div>
 
-                    
-                
-
                     {/* Upload Your Own Wallpapers */}
                     <div className="settings-section">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <h4 className="section-heading text-text-primary">Upload Your Own</h4>
                         {wallpapers.length > 0 && (
-                          <button
-                            onClick={clearAllWallpapers}
-                            className="button-regular button-regular--outlined font-section-title text-section-title text-error border-error text-sm px-3 py-1.5 hover:bg-error/10"
-                          >
-                            Clear All
-                          </button>
+                          confirmClearWallpapers ? (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmClearWallpapers(false)}
+                                className="button-compact button-secondary font-label-secondary text-label-secondary"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearAllWallpapers();
+                                  setConfirmClearWallpapers(false);
+                                }}
+                                className="button-compact border border-error bg-error/10 text-error font-label-secondary text-label-secondary hover:bg-error/20"
+                              >
+                                Confirm Clear
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearWallpapers(true)}
+                              className="button-regular button-regular--outlined font-section-title text-section-title text-error border border-error text-sm px-3 py-1.5 hover:bg-error/10"
+                            >
+                              Clear All
+                            </button>
+                          )
                         )}
                       </div>
                       <div className="space-y-4">
@@ -649,10 +1482,18 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             onClick={() => fileInputRef.current?.click()}
                             className="w-20 h-20 rounded-xl border-2 border-border-subtle bg-surface-container-low hover:border-primary hover:bg-surface-container transition-all flex flex-col items-center justify-center gap-2"
                           >
-                            <span className="material-symbols-outlined text-3xl text-text-muted">cloud_upload</span>
+                            <span className="material-symbols-outlined text-3xl text-text-muted" aria-hidden="true">cloud_upload</span>
                             <span className="label-copy text-text-secondary">Upload</span>
                           </button>
                         </div>
+                        {wallpaperMessage && (
+                          <p
+                            className={`label-copy ${wallpaperMessage.type === "error" ? "text-error" : "text-text-secondary"}`}
+                            role={wallpaperMessage.type === "error" ? "alert" : "status"}
+                          >
+                            {wallpaperMessage.text}
+                          </p>
+                        )}
                         {wallpapers.length > 0 && (
                           <>
                             <div className="flex items-center justify-between text-sm text-text-secondary">
@@ -660,30 +1501,42 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             </div>
                             <div className="wallpaper-preview-grid">
                               {wallpapers.map((wp) => (
-                                <div key={wp.id} className={`relative aspect-square rounded-lg overflow-hidden border-2 transition-all ${
-                                  activeWallpaper === wp.id ? "border-primary" : "border-border-subtle"
-                                } bg-surface-container-low cursor-pointer`} onClick={() => setActiveWallpaper(wp.id)}>
-                                  <img src={wp.preview} alt={wp.name} className="w-full h-full object-cover" />
-                                  <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
-                                    {activeWallpaper === wp.id ? (
-                                      <span className="material-symbols-outlined text-white text-3xl">check_circle</span>
-                                    ) : (
-                                      <span className="material-symbols-outlined text-white text-3xl">check_circle_outline</span>
-                                    )}
-                                  </div>
+                                <div
+                                  key={wp.id}
+                                  className={`wallpaper-preview-card ${activeWallpaper === wp.id ? "border-primary" : "border-border-subtle"}`}
+                                >
                                   <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      removeWallpaper(wp.id);
-                                    }}
-                                    className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/50 text-white flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity"
+                                    type="button"
+                                    onClick={() => setActiveWallpaper(wp.id)}
+                                    aria-label={`Use ${wp.name} wallpaper`}
+                                    aria-pressed={activeWallpaper === wp.id}
+                                    className="w-full h-full block cursor-pointer relative group"
+                                  >
+                                    <img src={wp.preview} alt={wp.name} className="w-full h-full object-cover" />
+                                    <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+                                      <span className="material-symbols-outlined text-white text-3xl" aria-hidden="true">
+                                        {activeWallpaper === wp.id ? "check_circle" : "check_circle_outline"}
+                                      </span>
+                                    </div>
+                                    {activeWallpaper === wp.id && (
+                                      <span
+                                        className="absolute top-2 left-2 material-symbols-outlined text-white text-[20px] drop-shadow"
+                                        style={{ fontVariationSettings: "'FILL' 1" }}
+                                        aria-hidden="true"
+                                      >
+                                        check_circle
+                                      </span>
+                                    )}
+                                    <span className="wallpaper-name-overlay">{wp.name}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeWallpaper(wp.id)}
+                                    className="wallpaper-remove-btn"
                                     aria-label={`Remove ${wp.name}`}
                                   >
-                                    <span className="material-symbols-outlined text-[16px]">close</span>
+                                    <span className="material-symbols-outlined" aria-hidden="true">close</span>
                                   </button>
-                                  <div className="wallpaper-name-overlay absolute bottom-0 left-0 right-0 p-2 bg-gradient-to-t from-black/60 to-transparent text-white text-xs truncate">
-                                    {wp.name}
-                                  </div>
                                 </div>
                               ))}
                             </div>
@@ -692,14 +1545,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                       </div>
                     </div>
 
-<div className="settings-section">
+                    <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Background Adjustments</h4>
                       <div className="settings-slider-group">
                         <div className="flex justify-between items-center">
-                          <label className="font-body-main text-body-main text-on-surface">Background Blur</label>
+                          <label htmlFor="wallpaper-blur-slider" className="font-body-main text-body-main text-on-surface">Background Blur</label>
                           <span className="font-label-secondary text-label-secondary text-text-secondary">{wallpaperBlur}px</span>
                         </div>
                         <input
+                          id="wallpaper-blur-slider"
                           type="range"
                           min="0"
                           max="24"
@@ -710,10 +1564,11 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                       </div>
                       <div className="settings-slider-group">
                         <div className="flex justify-between items-center">
-                          <label className="font-body-main text-body-main text-on-surface">Background Darkness</label>
+                          <label htmlFor="wallpaper-darkness-slider" className="font-body-main text-body-main text-on-surface">Background Darkness</label>
                           <span className="font-label-secondary text-label-secondary text-text-secondary">{wallpaperDarkness}%</span>
                         </div>
                         <input
+                          id="wallpaper-darkness-slider"
                           type="range"
                           min="0"
                           max="70"
@@ -750,11 +1605,12 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                           </button>
                         </div>
                         {slideshowSettings.enabled && (
-                          <div className="space-y-4 ml-14 border-l-2 border-border-subtle pl-4">
+                          <div className="space-y-4 ml-4 sm:ml-14 border-l-2 border-border-subtle pl-4">
                             <div className="settings-field">
-                              <label className="font-label-secondary text-label-secondary text-text-secondary">Interval</label>
+                              <label htmlFor="slideshow-interval-select" className="font-label-secondary text-label-secondary text-text-secondary">Interval</label>
                               <div className="settings-select-wrap">
                                 <select
+                                  id="slideshow-interval-select"
                                   value={slideshowSettings.interval}
                                   onChange={(e) => setSlideshowSettings({ interval: e.target.value })}
                                   className="form-control settings-select bg-transparent font-body-main text-body-main text-on-surface appearance-none"
@@ -776,7 +1632,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                               <label className="font-label-secondary text-label-secondary text-text-secondary">Slideshow Folder</label>
                               <div className="space-y-2">
                                 <input
-                                  ref={folderInputRef}
+                                  ref={setFolderInputNode}
                                   type="file"
                                   multiple
                                   onChange={handleFolderSelect}
@@ -798,7 +1654,10 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                     </div>
                                     <button
                                       type="button"
-                                      onClick={clearSlideshowFolder}
+                                      onClick={() => {
+                                        clearSlideshowFolder();
+                                        setSlideshowMessage(null);
+                                      }}
                                       className="text-text-muted hover:text-error transition-colors p-1 rounded-full shrink-0"
                                       aria-label="Remove slideshow folder"
                                     >
@@ -810,13 +1669,21 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                     <button
                                       type="button"
                                       onClick={() => folderInputRef.current?.click()}
-                                      className="button-regular button-regular--outlined font-section-title text-section-title group w-full justify-start"
+                                      className="button-regular button-regular--outlined border border-border-subtle font-section-title text-section-title group w-full justify-start hover:bg-surface-container"
                                     >
-                                      <span className="material-symbols-outlined text-[18px]">folder_open</span>
+                                      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">folder_open</span>
                                       Select Folder for Slideshow
                                     </button>
                                     <div className="label-copy text-text-muted">Select a folder containing images for the slideshow</div>
                                   </>
+                                )}
+                                {slideshowMessage && (
+                                  <p
+                                    className={`label-copy ${slideshowMessage.type === "error" ? "text-error" : "text-text-secondary"}`}
+                                    role={slideshowMessage.type === "error" ? "alert" : "status"}
+                                  >
+                                    {slideshowMessage.text}
+                                  </p>
                                 )}
                               </div>
                             </div>
@@ -830,7 +1697,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                   onClick={nextSlideshowImage}
                                   className="button-regular button-secondary font-section-title text-section-title w-full justify-start"
                                 >
-                                  <span className="material-symbols-outlined text-[18px]">skip_next</span>
+                                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">skip_next</span>
                                   Show Next Wallpaper Now
                                 </button>
                                 <div className="label-copy text-text-muted">Instantly switch to the next image in the folder</div>
@@ -848,6 +1715,18 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                 </div>
                               </div>
                             )}
+
+                            {slideshowSettings.enabled && slideshowSettings.folderName && slideshowSettings.images.length === 0 && (
+                              <div className="settings-info-banner bg-warning-container/20 border border-warning-container/30 rounded-lg p-4">
+                                <div className="flex items-start gap-3">
+                                  <span className="material-symbols-outlined text-warning text-[20px] mt-0.5" aria-hidden="true">warning</span>
+                                  <div className="flex-1">
+                                    <div className="font-body-main text-body-main text-on-surface">No Images Loaded</div>
+                                    <div className="label-copy text-text-secondary mt-1">Remove and re-select a folder with images to enable slideshow rotation. Your normal wallpaper is used until then.</div>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -856,37 +1735,27 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                     {/* Live Wallpaper */}
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Live Wallpaper</h4>
-                      <div className="space-y-4">
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <div className="font-body-main text-body-main text-on-surface">Enable Live Wallpaper</div>
-                            <div className="label-copy text-text-secondary">Animated/Interactive backgrounds (coming soon)</div>
-                          </div>
-                          <button
-                            role="switch"
-                            aria-checked={liveWallpaperEnabled}
-                            onClick={() => setLiveWallpaperEnabled(!liveWallpaperEnabled)}
-                            className={`settings-toggle relative w-11 h-6 rounded-full transition-colors ${
-                              liveWallpaperEnabled ? "bg-primary" : "bg-surface-container-high"
+                      <div className="flex items-center justify-between gap-4">
+                        <div>
+                          <div className="font-body-main text-body-main text-on-surface">Enable Live Wallpaper</div>
+                          <div className="label-copy text-text-secondary">Calm animated ambient gradient over your backdrop</div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={liveWallpaper}
+                          onClick={() => setLiveWallpaper(!liveWallpaper)}
+                          className={`settings-toggle relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                            liveWallpaper ? "bg-primary" : "bg-surface-container-high"
+                          }`}
+                          aria-label="Toggle live wallpaper"
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-surface-white shadow-md transition-transform ${
+                              liveWallpaper ? "translate-x-full" : "translate-x-0"
                             }`}
-                            aria-label="Toggle live wallpaper"
-                          >
-                            <span
-                              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-surface-white shadow-md transition-transform ${
-                                liveWallpaperEnabled ? "translate-x-full" : "translate-x-0"
-                              }`}
-                            />
-                          </button>
-                        </div>
-                        <div className="settings-info-banner bg-tertiary-container/20 border border-tertiary-container/30 rounded-lg p-4">
-                          <div className="flex items-start gap-3">
-                            <span className="material-symbols-outlined text-tertiary text-[20px] mt-0.5" aria-hidden="true">info</span>
-                            <div className="flex-1">
-                              <div className="font-body-main text-body-main text-on-surface">Live Wallpapers Coming Soon</div>
-                              <div className="label-copy text-text-secondary mt-1">Support for animated WebGL/Canvas backgrounds and Lottie animations is planned for a future update.</div>
-                            </div>
-                          </div>
-                        </div>
+                          />
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -896,39 +1765,102 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
               {/* Layout Tab */}
               {activeNav === "layout" && (
                 <>
-                  <h3 className="page-title text-on-surface settings-page-heading hidden md:block">Layout</h3>
+                  <div className="hidden md:flex items-center justify-between gap-4 settings-page-heading">
+                    <h3 className="page-title text-on-surface">Layout</h3>
+                    <span className="label-copy text-primary inline-flex items-center gap-1.5 shrink-0">
+                      <span className="material-symbols-outlined text-[15px]" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">check_circle</span>
+                      Applied live
+                    </span>
+                  </div>
                   <div className="settings-sections space-y-section-gap">
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Navbar Location</h4>
-                      <div className="label-copy text-text-secondary mb-4">Choose where the navigation bar appears (requires reload)</div>
+                      <div className="label-copy text-text-secondary mb-4">Choose where the navigation bar sits across your workspace.</div>
                       <div className="space-y-3">
                         {[
                           { value: "bottom-center", label: "Bottom Center", desc: "Default dock at bottom center" },
                           { value: "left", label: "Left Sidebar", desc: "Vertical sidebar on the left" },
                           { value: "right", label: "Right Sidebar", desc: "Vertical sidebar on the right" },
                         ].map((option) => (
-                          <label key={option.value} className="flex items-center gap-4 p-4 rounded-lg border-2 transition-all cursor-pointer group relative">
+                          <label
+                            key={option.value}
+                            className={`flex items-center gap-4 p-4 rounded-lg border-2 transition-all cursor-pointer group relative ${
+                              navbarPosition === option.value
+                                ? "border-primary bg-primary/5"
+                                : "border-border-subtle hover:border-outline-variant"
+                            }`}
+                          >
                             <input
                               type="radio"
                               name="navbarLocation"
                               value={option.value}
-                              checked={navbarLocation === option.value}
-                              onChange={(e) => setNavbarLocation(e.target.value as "bottom-center" | "left" | "right")}
+                              checked={navbarPosition === option.value}
+                              onChange={(e) => setNavbarPosition(e.target.value as NavbarPosition)}
                               className="peer sr-only"
                             />
                             <div className="flex-1">
-                              <div className="font-body-main text-body-main text-on-surface peer-checked:text-primary">{option.label}</div>
+                              <div className={`font-body-main text-body-main ${navbarPosition === option.value ? "text-primary font-medium" : "text-on-surface"}`}>{option.label}</div>
                               <div className="label-copy text-text-secondary">{option.desc}</div>
                             </div>
                             <div className={`w-6 h-6 rounded-full border-2 transition-all ${
-                              navbarLocation === option.value ? "border-primary bg-primary/10" : "border-border-subtle"
+                              navbarPosition === option.value ? "border-primary bg-primary/10" : "border-border-subtle"
                             }`}>
-                              {navbarLocation === option.value && (
-                                <span className="material-symbols-outlined text-primary text-[18px] flex items-center justify-center w-full h-full" style={{ fontVariationSettings: "'FILL' 1" }}>check</span>
+                              {navbarPosition === option.value && (
+                                <span className="material-symbols-outlined text-primary text-[18px] flex items-center justify-center w-full h-full" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">check</span>
                               )}
                             </div>
                           </label>
                         ))}
+                      </div>
+                    </div>
+
+                    <div className="settings-section">
+                      <h4 className="section-heading text-text-primary">Home Widgets</h4>
+                      <div className="space-y-4">
+                        <div className="flex items-center justify-between gap-4">
+                          <div>
+                            <div className="font-body-main text-body-main text-on-surface">Show Todo List in Home</div>
+                            <div className="label-copy text-text-secondary">Display the todo list on the home page</div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={showTodoListInHome}
+                            onClick={() => setShowTodoListInHome(!showTodoListInHome)}
+                            className={`settings-toggle relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                              showTodoListInHome ? "bg-primary" : "bg-surface-container-high"
+                            }`}
+                            aria-label="Toggle show todo list in home"
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-surface-white shadow-md transition-transform ${
+                                showTodoListInHome ? "translate-x-full" : "translate-x-0"
+                              }`}
+                            />
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between gap-4">
+                          <div>
+                            <div className="font-body-main text-body-main text-on-surface">Show Completed Tasks</div>
+                            <div className="label-copy text-text-secondary">Display completed tasks in todo lists</div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={showCompletedTasks}
+                            onClick={() => setShowCompletedTasks(!showCompletedTasks)}
+                            className={`settings-toggle relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                              showCompletedTasks ? "bg-primary" : "bg-surface-container-high"
+                            }`}
+                            aria-label="Toggle show completed tasks"
+                          >
+                            <span
+                              className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-surface-white shadow-md transition-transform ${
+                                showCompletedTasks ? "translate-x-full" : "translate-x-0"
+                              }`}
+                            />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -950,7 +1882,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                         </button>
                       </div>
                       <div className="space-y-4">
-                        {todoGroups.map((group, groupIndex) => {
+                        {todoGroups.map((group) => {
                           const isExpanded = expandedGroupIds.has(group.id);
                           return (
                             <div key={group.id} className="todo-group bg-surface-container-low rounded-xl border border-border-subtle px-4 py-1">
@@ -961,16 +1893,20 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                   onChange={(e) => updateTodoGroupName(group.id, e.target.value)}
                                   className="flex-1 bg-transparent border-none focus:outline-none font-body-main text-body-main text-on-surface placeholder:text-text-muted"
                                   placeholder="Group name"
+                                  aria-label="Todo group name"
                                 />
                                 <button
+                                  type="button"
                                   onClick={() => toggleGroupExpand(group.id)}
                                   className="icon-button text-text-secondary hover:text-primary transition-colors p-1 rounded-full hover:bg-surface-container"
+                                  aria-expanded={isExpanded}
                                   aria-label={isExpanded ? `Collapse ${group.name}` : `Expand ${group.name}`}
                                 >
                                   <span className={`material-symbols-outlined text-[16px] transition-transform duration-200 ${isExpanded ? "rotate-180" : ""}`} aria-hidden="true">expand_more</span>
                                 </button>
                                 {todoGroups.length > 1 && (
                                   <button
+                                    type="button"
                                     onClick={() => deleteTodoGroup(group.id)}
                                     className="icon-button text-text-muted hover:text-error transition-colors p-1 rounded-full hover:bg-surface-container"
                                     aria-label={`Delete ${group.name}`}
@@ -979,41 +1915,47 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                   </button>
                                 )}
                               </div>
-                              <div className="overflow-hidden transition-all duration-300 ease-in-out" style={{ maxHeight: isExpanded ? '500px' : '0', opacity: isExpanded ? 1 : 0, paddingTop: isExpanded ? '0.5rem' : '0', paddingBottom: isExpanded ? '0.5rem' : '0', borderTopWidth: isExpanded ? '1px' : '0' }}>
-                                <div className="space-y-2 mt-2 pt-2 border-t border-border-subtle">
-                                  {group.todos.map((todo) => (
-                                    <div key={todo.id} className="flex items-center gap-2">
-                                      <input
-                                        type="checkbox"
-                                        checked={todo.completed}
-                                        onChange={(e) => updateTodo(group.id, todo.id, { completed: e.target.checked })}
-                                        className="w-4 h-4 accent-primary"
-                                      />
-                                      <input
-                                        type="text"
-                                        value={todo.text}
-                                        onChange={(e) => updateTodo(group.id, todo.id, { text: e.target.value })}
-                                        className="flex-1 bg-transparent border-none focus:outline-none font-body-main text-body-main text-on-surface placeholder:text-text-muted"
-                                        placeholder="Add a task..."
-                                      />
-                                      <button
-                                        onClick={() => deleteTodo(group.id, todo.id)}
-                                        className="icon-button text-text-muted hover:text-error transition-colors p-1 rounded-full hover:bg-surface-container opacity-0 group-hover:opacity-100"
-                                        aria-label="Delete task"
-                                      >
-                                        <span className="material-symbols-outlined text-[18px]" aria-hidden="true">close</span>
-                                      </button>
-                                    </div>
-                                  ))}
-                                  <button
-                                    onClick={() => addTodoToGroup(group.id)}
-                                    className="w-full text-left py-2 text-text-secondary hover:text-primary transition-colors font-body-main text-body-main flex items-center gap-2"
-                                  >
-                                    <span className="material-symbols-outlined text-[18px]">add</span>
-                                    Add task
-                                  </button>
+                              {isExpanded && (
+                                <div className="pb-2">
+                                  <div className="space-y-2 mt-2 pt-2 border-t border-border-subtle">
+                                    {group.todos.map((todo) => (
+                                      <div key={todo.id} className="group flex items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          checked={todo.completed}
+                                          onChange={(e) => updateTodo(group.id, todo.id, { completed: e.target.checked })}
+                                          className="w-4 h-4 accent-primary shrink-0"
+                                          aria-label={`Mark ${todo.text || "task"} as ${todo.completed ? "incomplete" : "complete"}`}
+                                        />
+                                        <input
+                                          type="text"
+                                          value={todo.text}
+                                          onChange={(e) => updateTodo(group.id, todo.id, { text: e.target.value })}
+                                          className="flex-1 min-w-0 bg-transparent border-none focus:outline-none font-body-main text-body-main text-on-surface placeholder:text-text-muted"
+                                          placeholder="Add a task..."
+                                          aria-label="Task text"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => deleteTodo(group.id, todo.id)}
+                                          className="icon-button text-text-muted hover:text-error transition-all p-1 rounded-full hover:bg-surface-container opacity-60 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 focus-visible:opacity-100 shrink-0"
+                                          aria-label={`Delete ${todo.text || "task"}`}
+                                        >
+                                          <span className="material-symbols-outlined text-[18px]" aria-hidden="true">close</span>
+                                        </button>
+                                      </div>
+                                    ))}
+                                    <button
+                                      type="button"
+                                      onClick={() => addTodoToGroup(group.id)}
+                                      className="w-full text-left py-2 text-text-secondary hover:text-primary transition-colors font-body-main text-body-main flex items-center gap-2"
+                                    >
+                                      <span className="material-symbols-outlined text-[18px]" aria-hidden="true">add</span>
+                                      Add task
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
+                              )}
                             </div>
                           );
                         })}
@@ -1080,11 +2022,12 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                     {/* Add New Weekly Goal Form */}
                     {showAddGoalForm ? (
                       <div className="settings-section bg-primary-container/20 border border-primary-container rounded-xl p-6">
-                        <h4 className="section-heading text-text-primary mb-4">Add New Weekly Goal</h4>
+                        <h4 className="section-heading text-text-primary mb-4">{editingGoalId ? "Edit Weekly Goal" : "Add New Weekly Goal"}</h4>
                         <div className="space-y-4 max-w-md">
                           <div className="settings-field">
-                            <label className="font-label-secondary text-label-secondary text-text-secondary">Goal Name</label>
+                            <label htmlFor="goal-name-input" className="font-label-secondary text-label-secondary text-text-secondary">Goal Name</label>
                             <input
+                              id="goal-name-input"
                               type="text"
                               value={newGoalName}
                               onChange={(e) => setNewGoalName(e.target.value)}
@@ -1094,8 +2037,9 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             />
                           </div>
                           <div className="settings-field">
-                            <label className="font-label-secondary text-label-secondary text-text-secondary">Target Hours</label>
+                            <label htmlFor="goal-hours-input" className="font-label-secondary text-label-secondary text-text-secondary">Target Hours</label>
                             <input
+                              id="goal-hours-input"
                               type="number"
                               value={newGoalTargetHours}
                               onChange={(e) => setNewGoalTargetHours(Number(e.target.value))}
@@ -1105,8 +2049,9 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             />
                           </div>
                           <div className="settings-field">
-                            <label className="font-label-secondary text-label-secondary text-text-secondary">Start Date</label>
+                            <label htmlFor="goal-start-date-input" className="font-label-secondary text-label-secondary text-text-secondary">Start Date</label>
                             <input
+                              id="goal-start-date-input"
                               type="date"
                               value={newGoalStartDate}
                               onChange={(e) => setNewGoalStartDate(e.target.value)}
@@ -1115,13 +2060,16 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                           </div>
                           <div className="flex gap-3 pt-2">
                             <button
+                              type="button"
                               onClick={handleAddWeeklyGoal}
-                              className="button-regular font-section-title text-section-title flex-1"
+                              disabled={!newGoalName.trim()}
+                              className="button-regular font-section-title text-section-title flex-1 disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                               {editingGoalId ? "Update Goal" : "Save Goal"}
                             </button>
                             <button
-                              onClick={editingGoalId ? cancelEdit : () => setShowAddGoalForm(false)}
+                              type="button"
+                              onClick={cancelEdit}
                               className="button-regular button-regular--outlined font-section-title text-section-title flex-1"
                             >
                               {editingGoalId ? "Cancel Edit" : "Cancel"}
@@ -1184,7 +2132,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                 <div className="h-2 bg-surface-container-high rounded-full overflow-hidden">
                                   <div
                                     className="h-full bg-primary rounded-full transition-all"
-                                    style={{ width: `${Math.min((goal.sessions.length * 2.5) / goal.targetHours * 100, 100)}%` }}
+                                    style={{ width: `${goal.targetHours > 0 ? Math.min((goal.sessions.length * 2.5) / goal.targetHours * 100, 100) : 0}%` }}
                                   />
                                 </div>
                               </div>
@@ -1259,31 +2207,114 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                         </div>
                         <div className="flex-1">
                           <div className="font-headline-page text-headline-page font-medium text-on-surface">Halberd</div>
-                          <div className="label-copy text-text-secondary mt-1">Version 0.1.0</div>
+                          <div className="label-copy text-text-secondary mt-1">Version {extensionVersion}</div>
                           <div className="body-copy text-text-primary mt-2">A productivity-focused new tab extension for Chrome. Built to help you focus, track habits, manage goals, and stay organized.</div>
                         </div>
                       </div>
                     </div>
 
-                    {/* Links */}
+                    {/* Data & Actions */}
                     <div className="settings-section">
-                      <h4 className="section-heading text-text-primary">Links</h4>
+                      <h4 className="section-heading text-text-primary">Data &amp; Actions</h4>
+                      <input
+                        ref={importBackupInputRef}
+                        type="file"
+                        accept="application/json,.json"
+                        onChange={handleImportBackupFile}
+                        className="sr-only"
+                        aria-label="Import Halberd backup JSON file"
+                      />
                       <div className="space-y-3">
-                        {[
-                          { icon: "code", label: "GitHub Repository", url: "#", desc: "View source code and contribute" },
-                          { icon: "bug_report", label: "Report an Issue", url: "#", desc: "Found a bug? Let us know" },
-                          { icon: "privacy_tip", label: "Privacy Policy", url: "#", desc: "How we handle your data" },
-                        ].map((link, index) => (
-                          <a key={index} href={link.url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-3 p-3 rounded-lg bg-surface-container-low hover:bg-surface-container transition-colors border border-border-subtle">
-                            <span className="material-symbols-outlined text-text-secondary text-[22px]">{link.icon}</span>
-                            <div className="flex-1">
-                              <div className="font-body-main text-body-main text-on-surface">{link.label}</div>
-                              <div className="label-copy text-text-secondary">{link.desc}</div>
+                        <button
+                          type="button"
+                          onClick={handleExportBackup}
+                          className="w-full text-left flex items-center gap-3 p-3 rounded-lg bg-surface-container-low border border-border-subtle hover:border-primary hover:bg-surface-container transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-primary text-[22px] shrink-0" aria-hidden="true">download</span>
+                          <div className="flex-1 min-w-0">
+                            <div className="font-body-main text-body-main text-on-surface font-medium">Export Backup (JSON)</div>
+                            <div className="label-copy text-text-secondary">Download your preferences, habits, and todo groups</div>
+                          </div>
+                          <span className="material-symbols-outlined text-text-muted text-[18px] shrink-0" aria-hidden="true">chevron_right</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => importBackupInputRef.current?.click()}
+                          className="w-full text-left flex items-center gap-3 p-3 rounded-lg bg-surface-container-low border border-border-subtle hover:border-primary hover:bg-surface-container transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-primary text-[22px] shrink-0" aria-hidden="true">upload</span>
+                          <div className="flex-1 min-w-0">
+                            <div className="font-body-main text-body-main text-on-surface font-medium">Import Backup (JSON)</div>
+                            <div className="label-copy text-text-secondary">Safely restore a previously exported backup file</div>
+                          </div>
+                          <span className="material-symbols-outlined text-text-muted text-[18px] shrink-0" aria-hidden="true">chevron_right</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleRestartOnboarding}
+                          className="w-full text-left flex items-center gap-3 p-3 rounded-lg bg-surface-container-low border border-border-subtle hover:border-primary hover:bg-surface-container transition-colors"
+                        >
+                          <span className="material-symbols-outlined text-primary text-[22px] shrink-0" aria-hidden="true">replay</span>
+                          <div className="flex-1 min-w-0">
+                            <div className="font-body-main text-body-main text-on-surface font-medium">Restart Onboarding</div>
+                            <div className="label-copy text-text-secondary">Re-run the initial setup walkthrough anytime</div>
+                          </div>
+                          <span className="material-symbols-outlined text-text-muted text-[18px] shrink-0" aria-hidden="true">chevron_right</span>
+                        </button>
+
+                        <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-surface-container-low border border-border-subtle flex-wrap">
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <span className="material-symbols-outlined text-text-secondary text-[22px] shrink-0" aria-hidden="true">restart_alt</span>
+                            <div className="min-w-0">
+                              <div className="font-body-main text-body-main text-on-surface font-medium">Reset Preferences</div>
+                              <div className="label-copy text-text-secondary">Resets appearance, layout, and effects only — keeps habits, todos, and goals</div>
                             </div>
-                            <span className="material-symbols-outlined text-text-muted">open_in_new</span>
-                          </a>
-                        ))}
+                          </div>
+                          {confirmResetPrefs ? (
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmResetPrefs(false)}
+                                className="button-compact button-secondary font-label-secondary text-label-secondary"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  resetPreferences();
+                                  setConfirmResetPrefs(false);
+                                  setDataMessage({ type: "success", text: "Preferences reset to defaults." });
+                                }}
+                                className="button-compact border border-error bg-error/10 text-error font-label-secondary text-label-secondary hover:bg-error/20"
+                              >
+                                Confirm Reset
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDataMessage(null);
+                                setConfirmResetPrefs(true);
+                              }}
+                              className="button-compact button-regular--outlined font-label-secondary text-label-secondary shrink-0"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {dataMessage && (
+                        <p
+                          className={`label-copy mt-3 ${dataMessage.type === "error" ? "text-error" : "text-primary"}`}
+                          role={dataMessage.type === "error" ? "alert" : "status"}
+                        >
+                          {dataMessage.text}
+                        </p>
+                      )}
                     </div>
 
                     {/* Credits */}
@@ -1331,18 +2362,23 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                       <div className="space-y-2 text-sm text-text-secondary">
                         <div>Licensed under the MIT License</div>
                         <div>Copyright © 2026 Halberd Contributors</div>
-                        <div className="pt-2 border-t border-border-subtle">
-                          <a href="#" className="text-primary hover:underline" target="_blank" rel="noopener noreferrer">View License on GitHub</a>
-                        </div>
                       </div>
                     </div>
 
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Account</h4>
-                      <button type="button" onClick={() => void signOut()} className="button-regular button-regular--outlined font-section-title text-section-title text-error border-error w-full justify-center">
+                      <button
+                        type="button"
+                        disabled={signingOut}
+                        onClick={() => void handleSignOut()}
+                        className="button-regular button-regular--outlined font-section-title text-section-title text-error border border-error w-full justify-center hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
                         <span className="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
-                        Sign out
+                        {signingOut ? "Signing out..." : "Sign out"}
                       </button>
+                      {signOutError && (
+                        <p className="label-copy text-error" role="alert">{signOutError}</p>
+                      )}
                     </div>
                   </div>
                 </>
@@ -1385,16 +2421,46 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             {connections.tasks && <button type="button" onClick={() => void removeService("tasks")} disabled={connectionBusy !== null} className="button-regular button-regular--outlined font-label-secondary text-label-secondary text-error border-error disabled:opacity-50">Remove</button>}
                           </div>
                         </div>
-                        {connectionMessage && <p className="label-copy text-text-secondary" role="status">{connectionMessage}</p>}
-{connections.tasks && googleTasks.length > 0 && (
+                        {connectionMessage && (
+                          <p
+                            className={`label-copy ${connectionMessageType === "error" ? "text-error" : "text-text-secondary"}`}
+                            role={connectionMessageType === "error" ? "alert" : "status"}
+                          >
+                            {connectionMessage}
+                          </p>
+                        )}
+                        {connections.tasks && (
                           <div className="rounded-xl border border-border-subtle p-4 space-y-2">
-                            <div className="section-heading text-text-primary">Google Tasks</div>
-                            {googleTasks.map((task) => (
-                              <label key={`${task.listId}-${task.id}`} className="flex items-center gap-3 text-sm text-text-primary">
-                                <input type="checkbox" checked={task.status === "completed"} onChange={() => void toggleGoogleTask(task)} />
-                                <span className={task.status === "completed" ? "line-through text-text-muted" : ""}>{task.title}</span>
-                              </label>
-                            ))}
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="section-heading text-text-primary">Google Tasks</div>
+                              <button
+                                type="button"
+                                onClick={() => void refreshGoogleTasks()}
+                                disabled={refreshingTasks || connectionBusy !== null}
+                                className="button-compact button-regular--outlined font-label-secondary text-label-secondary inline-flex items-center gap-1 disabled:opacity-50"
+                                aria-label="Refresh Google Tasks"
+                              >
+                                <span
+                                  className={`material-symbols-outlined text-[16px] ${refreshingTasks ? "animate-spin" : ""}`}
+                                  aria-hidden="true"
+                                >
+                                  refresh
+                                </span>
+                                {refreshingTasks ? "Refreshing..." : "Refresh"}
+                              </button>
+                            </div>
+                            {googleTasks.length === 0 ? (
+                              <p className="label-copy text-text-secondary">
+                                {refreshingTasks ? "Loading tasks..." : "No tasks found in Google Tasks."}
+                              </p>
+                            ) : (
+                              googleTasks.map((task) => (
+                                <label key={`${task.listId}-${task.id}`} className="flex items-center gap-3 text-sm text-text-primary">
+                                  <input type="checkbox" checked={task.status === "completed"} onChange={() => void toggleGoogleTask(task)} />
+                                  <span className={task.status === "completed" ? "line-through text-text-muted" : ""}>{task.title}</span>
+                                </label>
+                              ))
+                            )}
                           </div>
                         )}
                       </div>
@@ -1436,22 +2502,34 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                             </div>
                           </div>
                         )}
+                        {notificationError && (
+                          <p className="label-copy text-error" role="alert">{notificationError}</p>
+                        )}
                         {notificationSettings.enabled && (
-                          <div className="space-y-4 ml-14 border-l-2 border-border-subtle pl-4">
+                          <div className="space-y-4 ml-4 sm:ml-14 border-l-2 border-border-subtle pl-4">
                             <div className="settings-field">
-                              <label className="font-label-secondary text-label-secondary text-text-secondary">
+                              <label htmlFor="calendar-minutes-before" className="font-label-secondary text-label-secondary text-text-secondary">
                                 Remind me
                               </label>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <input
+                                  id="calendar-minutes-before"
                                   type="number"
                                   min={1}
                                   max={240}
-                                  value={notificationSettings.minutesBefore}
+                                  value={minutesBeforeInput}
                                   onChange={(e) => {
-                                    const value = Number(e.target.value);
-                                    if (Number.isFinite(value) && value >= 1) {
-                                      updateNotificationSettings({ minutesBefore: Math.min(240, Math.round(value)) });
+                                    const raw = e.target.value;
+                                    setMinutesBeforeInput(raw);
+                                    const parsed = Number(raw);
+                                    if (raw.trim() && Number.isInteger(parsed) && parsed >= 1 && parsed <= 240) {
+                                      updateNotificationSettings({ minutesBefore: parsed });
+                                    }
+                                  }}
+                                  onBlur={commitMinutesBefore}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.currentTarget.blur();
                                     }
                                   }}
                                   className="form-control w-24 bg-transparent font-body-main text-body-main text-on-surface border border-border-subtle rounded-lg px-3 py-2 focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary"
@@ -1473,43 +2551,155 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                   <h3 className="page-title text-on-surface settings-page-heading hidden md:block">Profile</h3>
                   <div className="settings-sections space-y-section-gap">
                     <div className="settings-section">
-                      <div className="profile-heading">
-                        <div className="profile-avatar">
-                          {(user?.user_metadata?.name as string | undefined)?.charAt(0).toUpperCase() || user?.email?.charAt(0).toUpperCase() || "H"}
+                      <div className="flex items-center justify-between gap-4 flex-wrap">
+                        <div className="profile-heading">
+                          <div className="profile-avatar">
+                            {displayName.charAt(0).toUpperCase() || user?.email?.charAt(0).toUpperCase() || "H"}
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h4 className="section-heading text-text-primary">Your account</h4>
+                              {storedPlan && (
+                                <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary-container text-primary border border-primary/20">
+                                  {storedPlan}
+                                </span>
+                              )}
+                            </div>
+                            <p className="label-copy text-text-secondary">
+                              {supabase ? "Signed in and synced with Halberd" : "Signed in locally (offline mode)"}
+                            </p>
+                          </div>
                         </div>
-                        <div>
-                          <h4 className="section-heading text-text-primary">Your account</h4>
-                          <p className="label-copy text-text-secondary">Signed in and synced with Halberd</p>
-                        </div>
+                        {!editingProfile && (
+                          <button
+                            type="button"
+                            onClick={startEditingProfile}
+                            className="button-compact button-regular--outlined font-label-secondary text-label-secondary inline-flex items-center gap-1.5"
+                          >
+                            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">edit</span>
+                            Edit
+                          </button>
+                        )}
                       </div>
                     </div>
 
                     <div className="settings-section">
-                      <div className="profile-detail-row">
-                        <span className="label-copy text-text-secondary">Name</span>
-                        <span className="body-copy text-text-primary">{(user?.user_metadata?.name as string | undefined) || "Not provided"}</span>
-                      </div>
-                      <div className="profile-detail-row">
-                        <span className="label-copy text-text-secondary">Email</span>
-                        <span className="body-copy text-text-primary profile-detail-value">{user?.email || "Not available"}</span>
-                      </div>
-                      <div className="profile-detail-row">
-                        <span className="label-copy text-text-secondary">Phone</span>
-                        <span className="body-copy text-text-primary">{(user?.user_metadata?.phone as string | undefined) || "Not provided"}</span>
-                      </div>
-                      <div className="profile-detail-row">
-                        <span className="label-copy text-text-secondary">Member since</span>
-                        <span className="body-copy text-text-primary">{user?.created_at ? new Date(user.created_at).toLocaleDateString("en-US", { month: "long", year: "numeric" }) : "Not available"}</span>
-                      </div>
+                      {editingProfile ? (
+                        <form onSubmit={(event) => void saveProfile(event)} className="space-y-4">
+                          <div className="settings-field">
+                            <label htmlFor="profile-name-input" className="font-label-secondary text-label-secondary text-text-secondary">Name</label>
+                            <input
+                              id="profile-name-input"
+                              type="text"
+                              value={profileNameInput}
+                              onChange={(e) => setProfileNameInput(e.target.value)}
+                              maxLength={80}
+                              autoFocus
+                              placeholder="Your name"
+                              className="form-control w-full bg-transparent border border-border-subtle rounded-lg px-3 py-2 font-body-main text-body-main text-on-surface focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary"
+                            />
+                          </div>
+                          <div className="settings-field">
+                            <label htmlFor="profile-phone-input" className="font-label-secondary text-label-secondary text-text-secondary">Phone</label>
+                            <input
+                              id="profile-phone-input"
+                              type="tel"
+                              value={profilePhoneInput}
+                              onChange={(e) => setProfilePhoneInput(e.target.value)}
+                              maxLength={32}
+                              placeholder="Optional phone number"
+                              className="form-control w-full bg-transparent border border-border-subtle rounded-lg px-3 py-2 font-body-main text-body-main text-on-surface focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary"
+                            />
+                          </div>
+                          <div className="profile-detail-row">
+                            <span className="label-copy text-text-secondary">Email</span>
+                            <span className="body-copy text-text-primary profile-detail-value">{user?.email || "Not available"}</span>
+                          </div>
+                          {profileMessage && (
+                            <p
+                              className={`label-copy ${profileMessage.type === "error" ? "text-error" : profileMessage.type === "success" ? "text-primary" : "text-text-secondary"}`}
+                              role={profileMessage.type === "error" ? "alert" : "status"}
+                            >
+                              {profileMessage.text}
+                            </p>
+                          )}
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="submit"
+                              disabled={profileSaving}
+                              className="button-regular button-primary font-label-secondary text-label-secondary disabled:opacity-50"
+                            >
+                              {profileSaving ? "Saving..." : "Save"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={profileSaving}
+                              onClick={cancelEditingProfile}
+                              className="button-regular button-regular--outlined font-label-secondary text-label-secondary disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="profile-detail-row">
+                            <span className="label-copy text-text-secondary">Name</span>
+                            <span className="body-copy text-text-primary">{displayName || "Not provided"}</span>
+                          </div>
+                          <div className="profile-detail-row">
+                            <span className="label-copy text-text-secondary">Email</span>
+                            <span className="body-copy text-text-primary profile-detail-value">{user?.email || "Not available"}</span>
+                          </div>
+                          <div className="profile-detail-row">
+                            <span className="label-copy text-text-secondary">Phone</span>
+                            <span className="body-copy text-text-primary">{displayPhone || "Not provided"}</span>
+                          </div>
+                          {storedPlan && (
+                            <div className="profile-detail-row">
+                              <span className="label-copy text-text-secondary">Plan</span>
+                              <span className="body-copy text-text-primary">{storedPlan}</span>
+                            </div>
+                          )}
+                          <div className="profile-detail-row">
+                            <span className="label-copy text-text-secondary">Member since</span>
+                            <span className="body-copy text-text-primary">
+                              {(() => {
+                                if (!user?.created_at) return "Not available";
+                                const created = new Date(user.created_at);
+                                return Number.isNaN(created.getTime())
+                                  ? "Not available"
+                                  : created.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+                              })()}
+                            </span>
+                          </div>
+                          {profileMessage && (
+                            <p
+                              className={`label-copy mt-3 ${profileMessage.type === "error" ? "text-error" : profileMessage.type === "success" ? "text-primary" : "text-text-secondary"}`}
+                              role={profileMessage.type === "error" ? "alert" : "status"}
+                            >
+                              {profileMessage.text}
+                            </p>
+                          )}
+                        </>
+                      )}
                     </div>
 
                     <div className="settings-section">
                       <h4 className="section-heading text-text-primary">Session</h4>
                       <p className="label-copy text-text-secondary">Sign out of Halberd on this browser.</p>
-                      <button type="button" onClick={() => void signOut()} className="button-regular button-regular--outlined font-section-title text-section-title text-error border-error w-full justify-center">
+                      <button
+                        type="button"
+                        disabled={signingOut}
+                        onClick={() => void handleSignOut()}
+                        className="button-regular button-regular--outlined font-section-title text-section-title text-error border border-error w-full justify-center hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed"
+                      >
                         <span className="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
-                        Log out
+                        {signingOut ? "Logging out..." : "Log out"}
                       </button>
+                      {signOutError && (
+                        <p className="label-copy text-error" role="alert">{signOutError}</p>
+                      )}
                     </div>
                   </div>
                 </>
@@ -1523,10 +2713,11 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                       <div className="flex items-center justify-between mb-4">
                         <h4 className="section-heading text-text-primary">Your Habits</h4>
                         <button
+                          type="button"
                           onClick={() => setShowAddHabit(true)}
                           className="button-regular font-section-title text-section-title group"
                         >
-                          <span className="material-symbols-outlined text-[18px] group-hover:rotate-90 transition-transform duration-300" style={{ fontVariationSettings: "'FILL' 1" }}>add</span>
+                          <span className="material-symbols-outlined text-[18px] group-hover:rotate-90 transition-transform duration-300" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">add</span>
                           Add Habit
                         </button>
                       </div>
@@ -1540,17 +2731,20 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                               value={newHabitName}
                               onChange={(e) => setNewHabitName(e.target.value)}
                               placeholder="Habit name..."
+                              aria-label="New habit name"
                               className="w-full bg-surface-white border border-border-subtle rounded-lg px-3 py-2 text-sm text-on-surface focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary"
                               autoFocus
-                              onKeyDown={(e) => { if (e.key === "Enter") handleAddHabit(); if (e.key === "Escape") setShowAddHabit(false); }}
+                              onKeyDown={(e) => { if (e.key === "Enter") handleAddHabit(); if (e.key === "Escape") cancelAddHabit(); }}
                             />
-                            <div>
-                              <label className="text-xs font-medium text-text-secondary mb-1.5 block">Emoji</label>
+                            <div role="group" aria-label="Choose habit emoji">
+                              <span className="text-xs font-medium text-text-secondary mb-1.5 block">Emoji</span>
                               <div className="flex flex-wrap gap-1.5">
                                 {EMOJIS.map((emoji) => (
                                   <button
                                     key={emoji}
                                     type="button"
+                                    aria-label={`Select emoji ${emoji}`}
+                                    aria-pressed={newHabitEmoji === emoji}
                                     onClick={() => setNewHabitEmoji(emoji)}
                                     className={`w-8 h-8 rounded-lg flex items-center justify-center text-base transition-all duration-150 ${newHabitEmoji === emoji ? "bg-primary-container ring-2 ring-primary scale-110" : "bg-surface-white border border-border-subtle hover:bg-surface-container"}`}
                                   >
@@ -1559,13 +2753,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                 ))}
                               </div>
                             </div>
-                            <div>
-                              <label className="text-xs font-medium text-text-secondary mb-1.5 block">Color</label>
+                            <div role="group" aria-label="Choose habit color">
+                              <span className="text-xs font-medium text-text-secondary mb-1.5 block">Color</span>
                               <div className="flex flex-wrap gap-1.5">
                                 {HABIT_COLORS.map((color) => (
                                   <button
                                     key={color}
                                     type="button"
+                                    aria-label={`Select color ${color}`}
+                                    aria-pressed={newHabitColor === color}
                                     onClick={() => setNewHabitColor(color)}
                                     className="w-7 h-7 rounded-full transition-all duration-150 flex items-center justify-center"
                                     style={{
@@ -1576,15 +2772,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                     }}
                                   >
                                     {newHabitColor === color && (
-                                      <span className="material-symbols-outlined text-white text-[14px]" style={{ fontVariationSettings: "'FILL' 1" }}>check</span>
+                                      <span className="material-symbols-outlined text-white text-[14px]" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">check</span>
                                     )}
                                   </button>
                                 ))}
                               </div>
                             </div>
                             <div className="flex gap-2 pt-1">
-                              <button onClick={() => setShowAddHabit(false)} className="button-regular button-secondary font-label-secondary text-label-secondary">Cancel</button>
-                              <button onClick={handleAddHabit} disabled={!newHabitName.trim()} className="button-regular button-primary font-label-secondary text-label-secondary disabled:opacity-40 disabled:cursor-not-allowed">Create</button>
+                              <button type="button" onClick={cancelAddHabit} className="button-regular button-secondary font-label-secondary text-label-secondary">Cancel</button>
+                              <button type="button" onClick={handleAddHabit} disabled={!newHabitName.trim()} className="button-regular button-primary font-label-secondary text-label-secondary disabled:opacity-40 disabled:cursor-not-allowed">Create</button>
                             </div>
                           </div>
                         </div>
@@ -1600,16 +2796,18 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                         {habits.map((habit) => {
                           const isExpanded = expandedHabitIds.has(habit.id);
                           const isEditing = editingHabitId === habit.id;
+                          const habitColor = habit.color || "#94c7a4";
                           const streak = getStreakCount(habit.tracking);
+                          const bestStreak = getBestStreak(habit.tracking);
                           const completion = getCompletionRate(habit.tracking);
-                          const totalTracked = Object.values(habit.tracking).filter((s) => s !== "upcoming").length;
+                          const totalTracked = getTrackedDaysCount(habit.tracking);
                           return (
                             <div key={habit.id} className="rounded-xl border border-border-subtle bg-surface-container-low overflow-hidden transition-all duration-200">
                               {/* Habit row */}
                               <div className="flex items-center gap-3 px-4 py-3">
                                 <div
                                   className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 text-lg"
-                                  style={{ backgroundColor: `${habit.color}20`, border: `1px solid ${habit.color}40` }}
+                                  style={{ backgroundColor: `${habitColor}20`, border: `1px solid ${habitColor}40` }}
                                 >
                                   {habit.emoji}
                                 </div>
@@ -1619,6 +2817,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                       type="text"
                                       value={editHabitName}
                                       onChange={(e) => setEditHabitName(e.target.value)}
+                                      aria-label="Edit habit name"
                                       className="w-full bg-surface-white border border-border-subtle rounded-md px-2 py-1 text-sm text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
                                       autoFocus
                                       onKeyDown={(e) => { if (e.key === "Enter") handleEditHabit(habit.id); if (e.key === "Escape") setEditingHabitId(null); }}
@@ -1626,7 +2825,7 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                   ) : (
                                     <div className="font-body-main text-body-main text-on-surface font-medium truncate">{habit.name}</div>
                                   )}
-                                  <div className="flex items-center gap-2 mt-0.5">
+                                  <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                                     <span className="text-xs text-text-secondary">{streak} day streak</span>
                                     {totalTracked > 0 && (
                                       <>
@@ -1637,50 +2836,51 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                   </div>
                                 </div>
                                 <button
+                                  type="button"
                                   onClick={() => toggleHabitExpand(habit.id)}
                                   className="icon-button text-text-secondary hover:text-primary transition-colors p-1 rounded-full hover:bg-surface-container"
-                                  aria-label={isExpanded ? "Collapse" : "Expand"}
+                                  aria-expanded={isExpanded}
+                                  aria-label={isExpanded ? `Collapse ${habit.name}` : `Expand ${habit.name}`}
                                 >
-                                  <span className={`material-symbols-outlined text-[16px] transition-transform duration-200 ${isExpanded ? "rotate-180" : ""}`}>expand_more</span>
+                                  <span className={`material-symbols-outlined text-[16px] transition-transform duration-200 ${isExpanded ? "rotate-180" : ""}`} aria-hidden="true">expand_more</span>
                                 </button>
                                 {!isEditing && (
                                   <button
+                                    type="button"
                                     onClick={() => startEditHabit(habit)}
                                     className="icon-button text-text-muted hover:text-primary transition-colors p-1 rounded-full hover:bg-surface-container"
-                                    aria-label="Edit habit"
+                                    aria-label={`Edit ${habit.name}`}
                                   >
-                                    <span className="material-symbols-outlined text-[16px]">edit</span>
+                                    <span className="material-symbols-outlined text-[16px]" aria-hidden="true">edit</span>
                                   </button>
                                 )}
                                 <button
-                                  onClick={() => deleteHabit(habit.id)}
+                                  type="button"
+                                  onClick={() => handleDeleteHabit(habit.id)}
                                   className="icon-button text-text-muted hover:text-error transition-colors p-1 rounded-full hover:bg-surface-container"
-                                  aria-label="Delete habit"
+                                  aria-label={`Delete ${habit.name}`}
                                 >
-                                  <span className="material-symbols-outlined text-[16px]">delete</span>
+                                  <span className="material-symbols-outlined text-[16px]" aria-hidden="true">delete</span>
                                 </button>
                               </div>
 
                               {/* Expanded details */}
-                              <div
-                                className="overflow-hidden transition-all duration-300 ease-in-out"
-                                style={{
-                                  maxHeight: isExpanded ? '600px' : '0',
-                                  opacity: isExpanded ? 1 : 0,
-                                  borderTopWidth: isExpanded ? '1px' : '0',
-                                  borderColor: 'var(--border-subtle, #E9E9E5)',
-                                }}
-                              >
-                                <div className="px-4 py-3 space-y-3">
+                              {isExpanded && (
+                                <div
+                                  className="border-t px-4 py-3 space-y-3"
+                                  style={{ borderColor: 'var(--border-subtle, #E9E9E5)' }}
+                                >
                                   {isEditing ? (
                                     <>
-                                      <div>
-                                        <label className="text-xs font-medium text-text-secondary mb-1.5 block">Emoji</label>
+                                      <div role="group" aria-label="Edit habit emoji">
+                                        <span className="text-xs font-medium text-text-secondary mb-1.5 block">Emoji</span>
                                         <div className="flex flex-wrap gap-1.5">
                                           {EMOJIS.map((emoji) => (
                                             <button
                                               key={emoji}
                                               type="button"
+                                              aria-label={`Select emoji ${emoji}`}
+                                              aria-pressed={editHabitEmoji === emoji}
                                               onClick={() => setEditHabitEmoji(emoji)}
                                               className={`w-8 h-8 rounded-lg flex items-center justify-center text-base transition-all duration-150 ${editHabitEmoji === emoji ? "bg-primary-container ring-2 ring-primary scale-110" : "bg-surface-white border border-border-subtle hover:bg-surface-container"}`}
                                             >
@@ -1689,13 +2889,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                           ))}
                                         </div>
                                       </div>
-                                      <div>
-                                        <label className="text-xs font-medium text-text-secondary mb-1.5 block">Color</label>
+                                      <div role="group" aria-label="Edit habit color">
+                                        <span className="text-xs font-medium text-text-secondary mb-1.5 block">Color</span>
                                         <div className="flex flex-wrap gap-1.5">
                                           {HABIT_COLORS.map((color) => (
                                             <button
                                               key={color}
                                               type="button"
+                                              aria-label={`Select color ${color}`}
+                                              aria-pressed={editHabitColor === color}
                                               onClick={() => setEditHabitColor(color)}
                                               className="w-7 h-7 rounded-full transition-all duration-150 flex items-center justify-center"
                                               style={{
@@ -1706,15 +2908,15 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                               }}
                                             >
                                               {editHabitColor === color && (
-                                                <span className="material-symbols-outlined text-white text-[14px]" style={{ fontVariationSettings: "'FILL' 1" }}>check</span>
+                                                <span className="material-symbols-outlined text-white text-[14px]" style={{ fontVariationSettings: "'FILL' 1" }} aria-hidden="true">check</span>
                                               )}
                                             </button>
                                           ))}
                                         </div>
                                       </div>
                                       <div className="flex gap-2 pt-1">
-                                        <button onClick={() => setEditingHabitId(null)} className="button-regular button-secondary font-label-secondary text-label-secondary text-xs">Cancel</button>
-                                        <button onClick={() => handleEditHabit(habit.id)} disabled={!editHabitName.trim()} className="button-regular button-primary font-label-secondary text-label-secondary text-xs disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
+                                        <button type="button" onClick={() => setEditingHabitId(null)} className="button-regular button-secondary font-label-secondary text-label-secondary text-xs">Cancel</button>
+                                        <button type="button" onClick={() => handleEditHabit(habit.id)} disabled={!editHabitName.trim()} className="button-regular button-primary font-label-secondary text-label-secondary text-xs disabled:opacity-40 disabled:cursor-not-allowed">Save</button>
                                       </div>
                                     </>
                                   ) : (
@@ -1722,8 +2924,8 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                       <div className="flex items-center justify-between text-sm">
                                         <span className="text-text-secondary">Color</span>
                                         <div className="flex items-center gap-2">
-                                          <div className="w-4 h-4 rounded-full" style={{ backgroundColor: habit.color }} />
-                                          <span className="text-on-surface font-medium">{habit.color}</span>
+                                          <div className="w-4 h-4 rounded-full" style={{ backgroundColor: habitColor }} />
+                                          <span className="text-on-surface font-medium">{habitColor}</span>
                                         </div>
                                       </div>
                                       <div className="flex items-center justify-between text-sm">
@@ -1732,47 +2934,89 @@ const [connectionBusy, setConnectionBusy] = useState<"calendar" | "tasks" | null
                                       </div>
                                       <div className="flex items-center justify-between text-sm">
                                         <span className="text-text-secondary">Best streak</span>
-                                        <span className="text-on-surface font-medium">{streak} days</span>
+                                        <span className="text-on-surface font-medium">{bestStreak} day{bestStreak !== 1 ? "s" : ""}</span>
                                       </div>
-                                      {/* Monthly tracking grid */}
+                                      {/* Last 35 days tracking grid */}
                                       <div>
-                                        <span className="text-text-secondary text-sm block mb-2">This Month</span>
-                                        <div className="grid gap-1.5 w-max" style={{ gridTemplateColumns: 'repeat(7, 20px)' }}>
-                                          {(() => {
-                                            const dates: string[] = [];
-                                            const today = new Date();
-                                            for (let i = -34; i <= 0; i++) {
-                                              const d = new Date(today);
-                                              d.setDate(d.getDate() + i);
-                                              dates.push(d.toISOString().split("T")[0]!);
-                                            }
-                                            return dates.map((dateStr) => {
-                                              const status = habit.tracking[dateStr] || "upcoming";
-                                              const habitColor = habit.color || "#94c7a4";
-                                              const d = new Date(dateStr + "T00:00:00");
-                                              const label = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-                                              return (
-                                                <div
-                                                  key={dateStr}
-                                                  className="transition-transform duration-150"
-                                                  style={{
-                                                    width: '20px',
-                                                    height: '20px',
-                                                    borderRadius: '50%',
-                                                    border: status === "done" ? `2px solid ${habitColor}` : '2px solid #aeb3b0',
-                                                    backgroundColor: status === "done" ? habitColor : 'transparent',
-                                                  }}
-                                                  title={`${label}: ${status}`}
-                                                />
-                                              );
-                                            });
-                                          })()}
+                                        <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                                          <span className="text-text-secondary text-sm">Last 35 days</span>
+                                          <span className="label-copy text-text-muted">Click a day to toggle</span>
                                         </div>
+                                        {(() => {
+                                          const dates: Date[] = [];
+                                          const today = new Date();
+                                          for (let i = -34; i <= 0; i++) {
+                                            dates.push(new Date(today.getFullYear(), today.getMonth(), today.getDate() + i));
+                                          }
+                                          const weekdayHeaders = dates.slice(0, 7).map((d) =>
+                                            d.toLocaleDateString("en-US", { weekday: "narrow" })
+                                          );
+                                          return (
+                                            <div className="space-y-1.5">
+                                              <div className="grid gap-1.5 w-max" style={{ gridTemplateColumns: 'repeat(7, 22px)' }} aria-hidden="true">
+                                                {weekdayHeaders.map((dayLabel, idx) => (
+                                                  <span key={idx} className="text-[10px] font-medium text-text-muted text-center">{dayLabel}</span>
+                                                ))}
+                                              </div>
+                                              <div className="grid gap-1.5 w-max" style={{ gridTemplateColumns: 'repeat(7, 22px)' }}>
+                                                {dates.map((d) => {
+                                                  const dateStr = formatLocalDate(d);
+                                                  const status = habit.tracking[dateStr] || "upcoming";
+                                                  const label = d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+                                                  const statusLabel = status === "done" ? "done" : status === "missed" ? "missed" : "unmarked";
+                                                  return (
+                                                    <button
+                                                      key={dateStr}
+                                                      type="button"
+                                                      onClick={() => toggleHabitDate(habit.id, dateStr)}
+                                                      className="transition-transform duration-150 hover:scale-110 flex items-center justify-center rounded-full"
+                                                      style={{
+                                                        width: '22px',
+                                                        height: '22px',
+                                                        border: status === "done"
+                                                          ? `2px solid ${habitColor}`
+                                                          : status === "missed"
+                                                            ? '2px solid #d66b6b'
+                                                            : '2px solid #aeb3b0',
+                                                        backgroundColor: status === "done"
+                                                          ? habitColor
+                                                          : status === "missed"
+                                                            ? '#d66b6b20'
+                                                            : 'transparent',
+                                                      }}
+                                                      aria-label={`${habit.name} on ${label}: ${statusLabel}. Click to cycle status.`}
+                                                      aria-pressed={status === "done"}
+                                                      title={`${label}: ${statusLabel}`}
+                                                    >
+                                                      {status === "missed" && (
+                                                        <span className="text-[10px] leading-none text-[#ba1a1a] font-bold" aria-hidden="true">×</span>
+                                                      )}
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                              <div className="flex items-center gap-3 pt-1 text-[11px] text-text-muted">
+                                                <span className="inline-flex items-center gap-1">
+                                                  <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: habitColor }} aria-hidden="true" />
+                                                  Done
+                                                </span>
+                                                <span className="inline-flex items-center gap-1">
+                                                  <span className="w-2.5 h-2.5 rounded-full inline-block border border-[#d66b6b] bg-[#d66b6b20]" aria-hidden="true" />
+                                                  Missed
+                                                </span>
+                                                <span className="inline-flex items-center gap-1">
+                                                  <span className="w-2.5 h-2.5 rounded-full inline-block border border-[#aeb3b0]" aria-hidden="true" />
+                                                  Unmarked
+                                                </span>
+                                              </div>
+                                            </div>
+                                          );
+                                        })()}
                                       </div>
                                     </div>
                                   )}
                                 </div>
-                              </div>
+                              )}
                             </div>
                           );
                         })}

@@ -32,7 +32,6 @@ import {
   updateProductiveSessionInDB,
   removeProductiveSessionFromDB,
   clearProductiveSessionsFromDB,
-  getHabits,
   setHabitsInDB,
 } from '@/lib/db';
 import {
@@ -79,6 +78,89 @@ export interface SlideshowSettings {
   images: string[];
 }
 
+export type AppTheme = "light" | "dark";
+export type AppFontFamily = "Inter" | "System" | "Serif" | "Mono";
+export type AppFontSize = "Small" | "Medium" | "Large";
+export type NavbarPosition = "bottom-center" | "left" | "right";
+
+export interface AppearanceSettings {
+  theme: AppTheme;
+  accentColor: string;
+  fontFamily: AppFontFamily;
+  fontSize: AppFontSize;
+  panelBlur: number;
+  panelOpacity: number;
+}
+
+export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettings = {
+  theme: "light",
+  accentColor: "#486551",
+  fontFamily: "Inter",
+  fontSize: "Medium",
+  panelBlur: 16,
+  panelOpacity: 95,
+};
+
+const DEFAULT_NAVBAR_POSITION: NavbarPosition = "bottom-center";
+const DEFAULT_LIVE_WALLPAPER = false;
+
+function formatLocalDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function isAppTheme(value: unknown): value is AppTheme {
+  return value === "light" || value === "dark";
+}
+
+function isAppFontFamily(value: unknown): value is AppFontFamily {
+  return value === "Inter" || value === "System" || value === "Serif" || value === "Mono";
+}
+
+function isAppFontSize(value: unknown): value is AppFontSize {
+  return value === "Small" || value === "Medium" || value === "Large";
+}
+
+function isNavbarPosition(value: unknown): value is NavbarPosition {
+  return value === "bottom-center" || value === "left" || value === "right";
+}
+
+function normalizeHexColor(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  const shortMatch = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/.exec(trimmed);
+  if (shortMatch) {
+    return `#${shortMatch[1]}${shortMatch[1]}${shortMatch[2]}${shortMatch[2]}${shortMatch[3]}${shortMatch[3]}`.toLowerCase();
+  }
+  return null;
+}
+
+function sanitizeAppearance(
+  raw: unknown,
+  base: AppearanceSettings = DEFAULT_APPEARANCE_SETTINGS
+): AppearanceSettings {
+  if (!raw || typeof raw !== "object") return { ...base };
+  const input = raw as Record<string, unknown>;
+  const validAccent = normalizeHexColor(input.accentColor);
+  return {
+    theme: isAppTheme(input.theme) ? input.theme : base.theme,
+    accentColor: validAccent ?? base.accentColor,
+    fontFamily: isAppFontFamily(input.fontFamily) ? input.fontFamily : base.fontFamily,
+    fontSize: isAppFontSize(input.fontSize) ? input.fontSize : base.fontSize,
+    panelBlur:
+      typeof input.panelBlur === "number" && Number.isFinite(input.panelBlur)
+        ? Math.min(32, Math.max(0, input.panelBlur))
+        : base.panelBlur,
+    panelOpacity:
+      typeof input.panelOpacity === "number" && Number.isFinite(input.panelOpacity)
+        ? Math.min(100, Math.max(60, input.panelOpacity))
+        : base.panelOpacity,
+  };
+}
+
 export type { AutoTrackingConfig, ProductiveSession } from '@/lib/weeklyGoalTypes';
 export type WeeklyGoal = SharedWeeklyGoal;
 
@@ -87,6 +169,13 @@ interface SettingsContextType {
   setShowTodoListInHome: (value: boolean) => void;
   showCompletedTasks: boolean;
   setShowCompletedTasks: (value: boolean) => void;
+  appearance: AppearanceSettings;
+  updateAppearance: (updates: Partial<AppearanceSettings>) => void;
+  navbarPosition: NavbarPosition;
+  setNavbarPosition: (position: NavbarPosition) => void;
+  liveWallpaper: boolean;
+  setLiveWallpaper: (enabled: boolean) => void;
+  resetPreferences: () => void;
   todoGroups: TodoGroup[];
   setTodoGroups: (groups: TodoGroup[]) => void;
   addTodoGroup: (name?: string) => void;
@@ -97,6 +186,7 @@ interface SettingsContextType {
   deleteTodo: (groupId: string, todoId: string) => void;
   reorderTodos: (groupId: string, fromIndex: number, toIndex: number) => void;
   habits: Habit[];
+  setHabits: (habits: Habit[]) => void;
   addHabit: (habit: Omit<Habit, "id">) => void;
   updateHabit: (habitId: string, updates: Partial<Habit>) => void;
   deleteHabit: (habitId: string) => void;
@@ -140,54 +230,30 @@ const DEFAULT_GROUPS: TodoGroup[] = [
   { id: "1", name: "Personal", todos: [] },
 ];
 
-function generateInitialTracking(daysBack: number): Record<string, "done" | "missed" | "upcoming"> {
-  const tracking: Record<string, "done" | "missed" | "upcoming"> = {};
-  const today = new Date();
-  for (let i = daysBack - 1; i >= 0; i--) {
-    const date = new Date(today);
-    date.setDate(date.getDate() - i);
-    const dateStr = date.toISOString().split("T")[0]!;
-    const r = Math.random();
-    tracking[dateStr] = r > 0.6 ? "done" : r > 0.3 ? "missed" : "upcoming";
-  }
-  return tracking;
+const LEGACY_DEFAULT_HABITS: Record<string, string> = {
+  "1": "Read 20 minutes",
+  "2": "Morning workout",
+  "3": "Japanese practice",
+  "4": "No sugar",
+};
+
+function isLegacyDefaultHabit(habit: { id?: string; name?: string }): boolean {
+  return Boolean(
+    habit.id &&
+    habit.id in LEGACY_DEFAULT_HABITS &&
+    habit.name === LEGACY_DEFAULT_HABITS[habit.id]
+  );
 }
 
-const DEFAULT_HABITS: Habit[] = [
-  {
-    id: "1",
-    name: "Read 20 minutes",
-    emoji: "📚",
-    color: "#94c7a4",
-    tracking: generateInitialTracking(35),
-  },
-  {
-    id: "2",
-    name: "Morning workout",
-    emoji: "💪",
-    color: "#94c7a4",
-    tracking: generateInitialTracking(35),
-  },
-  {
-    id: "3",
-    name: "Japanese practice",
-    emoji: "🇯🇵",
-    color: "#94c7a4",
-    tracking: generateInitialTracking(35),
-  },
-  {
-    id: "4",
-    name: "No sugar",
-    emoji: "🚫",
-    color: "#94c7a4",
-    tracking: generateInitialTracking(35),
-  },
-];
+const DEFAULT_HABITS: Habit[] = [];
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   const [showTodoListInHome, setShowTodoListInHome] = useState(false);
   const [showCompletedTasks, setShowCompletedTasks] = useState(true);
+  const [appearance, setAppearance] = useState<AppearanceSettings>(DEFAULT_APPEARANCE_SETTINGS);
+  const [navbarPosition, setNavbarPositionState] = useState<NavbarPosition>(DEFAULT_NAVBAR_POSITION);
+  const [liveWallpaper, setLiveWallpaperState] = useState<boolean>(DEFAULT_LIVE_WALLPAPER);
   const [todoGroups, setTodoGroups] = useState<TodoGroup[]>(DEFAULT_GROUPS);
   const [habits, setHabits] = useState<Habit[]>(DEFAULT_HABITS);
   const [wallpapers, setWallpapers] = useState<WallpaperFile[]>([]);
@@ -209,7 +275,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   todoGroupsRef.current = todoGroups;
 
   const setSlideshowSettings = (settings: Partial<SlideshowSettings> | ((prev: SlideshowSettings) => SlideshowSettings)) => {
-    setSlideshowSettingsState(prev => 
+    setSlideshowSettingsState(prev =>
       typeof settings === 'function' ? settings(prev) : { ...prev, ...settings }
     );
   };
@@ -232,7 +298,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         name: image.name,
         data: image.data,
       }))
-    ).catch(() => {});
+    ).catch(() => { });
   };
 
   const clearSlideshowFolder = () => {
@@ -242,7 +308,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       images: [],
     }));
 
-    clearSlideshowImagesFromDB().catch(() => {});
+    clearSlideshowImagesFromDB().catch(() => { });
   };
 
   const [slideshowIndex, setSlideshowIndex] = useState(0);
@@ -257,10 +323,36 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const [initialized, setInitialized] = useState(false);
 
+  const updateAppearance = (updates: Partial<AppearanceSettings>) => {
+    setAppearance((prev) => sanitizeAppearance(updates, prev));
+  };
+
+  const setNavbarPosition = (position: NavbarPosition) => {
+    if (!isNavbarPosition(position)) return;
+    setNavbarPositionState(position);
+  };
+
+  const setLiveWallpaper = (enabled: boolean) => {
+    setLiveWallpaperState(Boolean(enabled));
+  };
+
+  const resetPreferences = () => {
+    setAppearance({ ...DEFAULT_APPEARANCE_SETTINGS });
+    setNavbarPositionState(DEFAULT_NAVBAR_POSITION);
+    setLiveWallpaperState(DEFAULT_LIVE_WALLPAPER);
+    setWallpaperBlur(0);
+    setWallpaperDarkness(0);
+    setShowTodoListInHome(false);
+    setShowCompletedTasks(true);
+  };
+
   useEffect(() => {
     setInitialized(false);
     setShowTodoListInHome(false);
     setShowCompletedTasks(true);
+    setAppearance({ ...DEFAULT_APPEARANCE_SETTINGS });
+    setNavbarPositionState(DEFAULT_NAVBAR_POSITION);
+    setLiveWallpaperState(DEFAULT_LIVE_WALLPAPER);
     setTodoGroups(DEFAULT_GROUPS);
     setHabits(DEFAULT_HABITS);
     setWallpapers([]);
@@ -276,13 +368,58 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     if (!user) return;
     const storedShowTodo = localStorage.getItem(userStorageKey(user.id, "showTodoListInHome"));
     if (storedShowTodo !== null) {
-      setShowTodoListInHome(JSON.parse(storedShowTodo));
+      try {
+        const parsed = JSON.parse(storedShowTodo);
+        if (typeof parsed === "boolean") {
+          setShowTodoListInHome(parsed);
+        }
+      } catch {
+        // ignore parse errors
+      }
     }
 
     const storedShowCompleted = localStorage.getItem(userStorageKey(user.id, "showCompletedTasks"));
     if (storedShowCompleted !== null) {
       try {
-        setShowCompletedTasks(JSON.parse(storedShowCompleted));
+        const parsed = JSON.parse(storedShowCompleted);
+        if (typeof parsed === "boolean") {
+          setShowCompletedTasks(parsed);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+
+    const storedAppearance = localStorage.getItem(userStorageKey(user.id, "appearance"));
+    if (storedAppearance !== null) {
+      try {
+        setAppearance(sanitizeAppearance(JSON.parse(storedAppearance), DEFAULT_APPEARANCE_SETTINGS));
+      } catch {
+        // ignore parse errors
+      }
+    }
+
+    const storedNavbarPosition = localStorage.getItem(userStorageKey(user.id, "navbarPosition"));
+    if (storedNavbarPosition !== null) {
+      try {
+        const parsed = JSON.parse(storedNavbarPosition);
+        if (isNavbarPosition(parsed)) {
+          setNavbarPositionState(parsed);
+        }
+      } catch {
+        if (isNavbarPosition(storedNavbarPosition)) {
+          setNavbarPositionState(storedNavbarPosition);
+        }
+      }
+    }
+
+    const storedLiveWallpaper = localStorage.getItem(userStorageKey(user.id, "liveWallpaper"));
+    if (storedLiveWallpaper !== null) {
+      try {
+        const parsed = JSON.parse(storedLiveWallpaper);
+        if (typeof parsed === "boolean") {
+          setLiveWallpaperState(parsed);
+        }
       } catch {
         // ignore parse errors
       }
@@ -304,47 +441,50 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     if (storedHabits !== null) {
       try {
         const parsed = JSON.parse(storedHabits);
-        if (Array.isArray(parsed) && parsed.length > 0) {
+        if (Array.isArray(parsed)) {
           // Migrate old habit format (weeklyProgress/monthlyData) to new format (tracking)
-          const migrated = parsed.map((h: any) => {
-            if (h.tracking) {
-              // Already new format, ensure color exists
-              if (!h.color) {
-                return { ...h, color: "#94c7a4" };
+          // and drop previously auto-seeded default habits.
+          const migrated = parsed
+            .filter((h: any) => h && !isLegacyDefaultHabit(h))
+            .map((h: any) => {
+              if (h.tracking) {
+                // Already new format, ensure color exists
+                if (!h.color) {
+                  return { ...h, color: "#94c7a4" };
+                }
+                return h;
               }
-              return h;
-            }
-            const tracking: Record<string, "done" | "missed" | "upcoming"> = {};
-            const today = new Date();
-            // weeklyProgress: last 7 days
-            if (Array.isArray(h.weeklyProgress)) {
-              for (let i = 6; i >= 0; i--) {
-                const date = new Date(today);
-                date.setDate(date.getDate() - i);
-                const dateStr = date.toISOString().split("T")[0]!;
-                tracking[dateStr] = h.weeklyProgress[6 - i] || "upcoming";
+              const tracking: Record<string, "done" | "missed" | "upcoming"> = {};
+              const today = new Date();
+              // weeklyProgress: last 7 days
+              if (Array.isArray(h.weeklyProgress)) {
+                for (let i = 6; i >= 0; i--) {
+                  const date = new Date(today);
+                  date.setDate(date.getDate() - i);
+                  const dateStr = formatLocalDate(date);
+                  tracking[dateStr] = h.weeklyProgress[6 - i] || "upcoming";
+                }
               }
-            }
-            // monthlyData: last 35 days
-            if (Array.isArray(h.monthlyData)) {
+              // monthlyData: last 35 days
+              if (Array.isArray(h.monthlyData)) {
+                for (let i = 34; i >= 0; i--) {
+                  const date = new Date(today);
+                  date.setDate(date.getDate() - i);
+                  const dateStr = formatLocalDate(date);
+                  if (!tracking[dateStr]) {
+                    tracking[dateStr] = h.monthlyData[34 - i] || "upcoming";
+                  }
+                }
+              }
+              // Fill any missing dates with "upcoming"
               for (let i = 34; i >= 0; i--) {
                 const date = new Date(today);
                 date.setDate(date.getDate() - i);
-                const dateStr = date.toISOString().split("T")[0]!;
-                if (!tracking[dateStr]) {
-                  tracking[dateStr] = h.monthlyData[34 - i] || "upcoming";
-                }
+                const dateStr = formatLocalDate(date);
+                if (!tracking[dateStr]) tracking[dateStr] = "upcoming";
               }
-            }
-            // Fill any missing dates with "upcoming"
-            for (let i = 34; i >= 0; i--) {
-              const date = new Date(today);
-              date.setDate(date.getDate() - i);
-              const dateStr = date.toISOString().split("T")[0]!;
-              if (!tracking[dateStr]) tracking[dateStr] = "upcoming";
-            }
-            return { ...h, tracking, color: h.color || "#94c7a4" };
-          });
+              return { ...h, tracking, color: h.color || "#94c7a4" };
+            });
           setHabits(migrated);
         }
       } catch {
@@ -374,7 +514,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     if (storedWallpaperBlur !== null) setWallpaperBlur(Number(storedWallpaperBlur) || 0);
     const storedWallpaperDarkness = localStorage.getItem(userStorageKey(user.id, "wallpaperDarkness"));
     if (storedWallpaperDarkness !== null) setWallpaperDarkness(Number(storedWallpaperDarkness) || 0);
-    
+
     const storedSlideshow = localStorage.getItem(userStorageKey(user.id, "slideshowSettings"));
     if (storedSlideshow !== null) {
       try {
@@ -386,20 +526,20 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         // ignore parse errors
       }
     }
-    
+
     // Load wallpapers from IndexedDB
     getWallpapers().then((wps) => {
       if (wps.length > 0) {
         setWallpapers(wps);
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     // Load weekly goals from IndexedDB
     getWeeklyGoals().then((goals) => {
       if (goals.length > 0) {
         setWeeklyGoals(goals);
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
     // Load slideshow folder images from IndexedDB
     getSlideshowImages().then((images) => {
@@ -409,13 +549,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
           images: images.map((image) => image.data),
         }));
       }
-    }).catch(() => {});
+    }).catch(() => { });
 
-    getProductiveSessions().then(setProductiveSessions).catch(() => {});
-
-    getHabits().then((storedHabits) => {
-      if (storedHabits.length > 0) setHabits(storedHabits);
-    }).catch(() => {});
+    getProductiveSessions().then(setProductiveSessions).catch(() => { });
 
     // Listen to habit updates from external tabs
     const handleStorageChange = (
@@ -425,7 +561,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if ((!areaName || areaName === "local") && changes["halberd_habits"]?.newValue) {
         const newHabits = changes["halberd_habits"].newValue as Habit[];
         if (Array.isArray(newHabits)) {
-          setHabits(newHabits);
+          setHabits(newHabits.filter((h) => h && !isLegacyDefaultHabit(h)));
         }
       }
     };
@@ -434,7 +570,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if (browser?.storage?.onChanged) {
         browser.storage.onChanged.addListener(handleStorageChange);
       }
-    } catch {}
+    } catch { }
 
     setInitialized(true);
 
@@ -443,7 +579,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         if (browser?.storage?.onChanged) {
           browser.storage.onChanged.removeListener(handleStorageChange);
         }
-      } catch {}
+      } catch { }
     };
   }, [user?.id]);
 
@@ -459,12 +595,27 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!initialized || !user) return;
+    localStorage.setItem(userStorageKey(user.id, "appearance"), JSON.stringify(appearance));
+  }, [appearance, initialized, user?.id]);
+
+  useEffect(() => {
+    if (!initialized || !user) return;
+    localStorage.setItem(userStorageKey(user.id, "navbarPosition"), JSON.stringify(navbarPosition));
+  }, [navbarPosition, initialized, user?.id]);
+
+  useEffect(() => {
+    if (!initialized || !user) return;
+    localStorage.setItem(userStorageKey(user.id, "liveWallpaper"), JSON.stringify(liveWallpaper));
+  }, [liveWallpaper, initialized, user?.id]);
+
+  useEffect(() => {
+    if (!initialized || !user) return;
     localStorage.setItem(userStorageKey(user.id, "todoGroups"), JSON.stringify(todoGroups));
     try {
       if (browser?.storage?.local) {
-        browser.storage.local.set({ halberd_todo_groups: todoGroups }).catch(() => {});
+        browser.storage.local.set({ halberd_todo_groups: todoGroups }).catch(() => { });
       }
-    } catch {}
+    } catch { }
   }, [todoGroups, initialized, user?.id]);
 
   // Todo data stays local-first. When Tasks is connected, this merge makes each
@@ -542,7 +693,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     return () => { cancelled = true; };
   }, [todoGroups, initialized, user?.id]);
 
-// Mirror Google tokens/connections into browser.storage.local so content
+  // Mirror Google tokens/connections into browser.storage.local so content
   // scripts (floating circle on other tabs) can read them.
   useEffect(() => {
     if (!user?.id) return;
@@ -567,18 +718,18 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!initialized || !user) return;
     localStorage.setItem(userStorageKey(user.id, "habits"), JSON.stringify(habits));
-    setHabitsInDB(habits).catch(() => {});
+    setHabitsInDB(habits).catch(() => { });
     try {
       if (browser?.storage?.local) {
-        browser.storage.local.set({ halberd_habits: habits }).catch(() => {});
+        browser.storage.local.set({ halberd_habits: habits }).catch(() => { });
       }
-    } catch {}
+    } catch { }
   }, [habits, initialized, user?.id]);
 
   useEffect(() => {
     if (!initialized || !user) return;
     wallpapers.forEach((wp) => {
-      addWallpaperToDB(wp).catch(() => {});
+      addWallpaperToDB(wp).catch(() => { });
     });
   }, [wallpapers, initialized, user?.id]);
 
@@ -614,7 +765,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!initialized) return;
     weeklyGoals.forEach((goal) => {
-      addWeeklyGoalToDB(goal).catch(() => {});
+      addWeeklyGoalToDB(goal).catch(() => { });
     });
   }, [weeklyGoals, initialized]);
 
@@ -661,11 +812,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       prev.map((g) =>
         g.id === groupId
           ? {
-              ...g,
-              todos: g.todos.map((t) =>
-                t.id === todoId ? { ...t, ...updates } : t
-              ),
-            }
+            ...g,
+            todos: g.todos.map((t) =>
+              t.id === todoId ? { ...t, ...updates } : t
+            ),
+          }
           : g
       )
     );
@@ -738,21 +889,27 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       });
       try {
         if (browser?.storage?.local) {
-          browser.storage.local.set({ halberd_habits: updated }).catch(() => {});
+          browser.storage.local.set({ halberd_habits: updated }).catch(() => { });
         }
-      } catch {}
+      } catch { }
       return updated;
     });
   };
 
   const addWallpaper = (wallpaper: WallpaperFile) => {
     setWallpapers((prev) => {
+      const existingIndex = prev.findIndex((wp) => wp.id === wallpaper.id);
+      if (existingIndex !== -1) {
+        const next = [...prev];
+        next[existingIndex] = wallpaper;
+        return next;
+      }
       if (prev.length === 0) {
         setActiveWallpaper(wallpaper.id);
       }
       return [...prev, wallpaper];
     });
-    addWallpaperToDB(wallpaper).catch(() => {});
+    addWallpaperToDB(wallpaper).catch(() => { });
   };
 
   const removeWallpaper = (id: string) => {
@@ -760,13 +917,13 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     if (activeWallpaper === id) {
       setActiveWallpaper(null);
     }
-    removeWallpaperFromDB(id).catch(() => {});
+    removeWallpaperFromDB(id).catch(() => { });
   };
 
   const clearAllWallpapers = () => {
     setWallpapers([]);
     setActiveWallpaper(null);
-    clearAllWallpapersFromDB().catch(() => {});
+    clearAllWallpapersFromDB().catch(() => { });
   };
 
   const addWeeklyGoal = (goal: Omit<WeeklyGoal, "id">) => {
@@ -776,7 +933,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
     };
     setWeeklyGoals((prev) => [...prev, newGoal]);
-    addWeeklyGoalToDB(newGoal).catch(() => {});
+    addWeeklyGoalToDB(newGoal).catch(() => { });
   };
 
   const updateWeeklyGoal = (goalId: string, updates: Partial<WeeklyGoal>) => {
@@ -787,7 +944,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const deleteWeeklyGoal = (goalId: string) => {
     setWeeklyGoals((prev) => prev.filter((g) => g.id !== goalId));
-    removeWeeklyGoalFromDB(goalId).catch(() => {});
+    removeWeeklyGoalFromDB(goalId).catch(() => { });
   };
 
   const toggleWeeklyGoalComplete = (goalId: string) => {
@@ -800,7 +957,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     const sessions = await getProductiveSessions(weeklyGoalId ? { weeklyGoalId } : undefined);
     setProductiveSessions((current) => weeklyGoalId
       ? [...current.filter((session) => session.weeklyGoalId !== weeklyGoalId), ...sessions]
-          .sort((a, b) => b.startTime - a.startTime)
+        .sort((a, b) => b.startTime - a.startTime)
       : sessions
     );
   };
@@ -840,6 +997,13 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         setShowTodoListInHome,
         showCompletedTasks,
         setShowCompletedTasks,
+        appearance,
+        updateAppearance,
+        navbarPosition,
+        setNavbarPosition,
+        liveWallpaper,
+        setLiveWallpaper,
+        resetPreferences,
         todoGroups,
         setTodoGroups,
         addTodoGroup,
@@ -850,6 +1014,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         deleteTodo,
         reorderTodos,
         habits,
+        setHabits,
         addHabit,
         updateHabit,
         deleteHabit,
@@ -878,13 +1043,13 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         addWeeklyGoal,
         updateWeeklyGoal,
         deleteWeeklyGoal,
-         toggleWeeklyGoalComplete,
-         productiveSessions,
-         refreshProductiveSessions,
-         addProductiveSession,
-         updateProductiveSession,
-         deleteProductiveSession,
-         clearProductiveSessions,
+        toggleWeeklyGoalComplete,
+        productiveSessions,
+        refreshProductiveSessions,
+        addProductiveSession,
+        updateProductiveSession,
+        deleteProductiveSession,
+        clearProductiveSessions,
       }}
     >
       {children}

@@ -35,6 +35,50 @@ export function cloneState(state: PomodoroState): PomodoroState {
   return { ...state };
 }
 
+function normalizePomodoro(raw: unknown): PomodoroState {
+  if (!raw || typeof raw !== "object") return { ...INACTIVE_POMODORO };
+  const input = raw as Partial<PomodoroState>;
+  const mode: PomodoroMode = input.mode === "rest" ? "rest" : "focus";
+  const workTime =
+    typeof input.workTime === "number" && Number.isFinite(input.workTime) && input.workTime >= 1
+      ? Math.round(input.workTime)
+      : DEFAULT_WORK_TIME;
+  const restTime =
+    typeof input.restTime === "number" && Number.isFinite(input.restTime) && input.restTime >= 1
+      ? Math.round(input.restTime)
+      : DEFAULT_REST_TIME;
+  const modeTotal = mode === "focus" ? workTime : restTime;
+  const sessionEndsAt =
+    typeof input.sessionEndsAt === "number" && Number.isFinite(input.sessionEndsAt) && input.sessionEndsAt > 0
+      ? input.sessionEndsAt
+      : 0;
+  const pausedTimeLeft =
+    typeof input.pausedTimeLeft === "number" && Number.isFinite(input.pausedTimeLeft) && input.pausedTimeLeft >= 0
+      ? Math.round(input.pausedTimeLeft)
+      : modeTotal;
+  return {
+    active: Boolean(input.active),
+    running: Boolean(input.running) && sessionEndsAt > 0,
+    mode,
+    workTime,
+    restTime,
+    sessionEndsAt: input.running ? sessionEndsAt : 0,
+    pausedTimeLeft,
+  };
+}
+
+export function arePomodorosEqual(a: PomodoroState, b: PomodoroState): boolean {
+  return (
+    a.active === b.active &&
+    a.running === b.running &&
+    a.mode === b.mode &&
+    a.workTime === b.workTime &&
+    a.restTime === b.restTime &&
+    a.sessionEndsAt === b.sessionEndsAt &&
+    a.pausedTimeLeft === b.pausedTimeLeft
+  );
+}
+
 export function getTotalTime(state: PomodoroState): number {
   return state.mode === "focus" ? state.workTime : state.restTime;
 }
@@ -44,7 +88,7 @@ export function getTimeLeft(state: PomodoroState, now = Date.now()): number {
   if (state.running && state.sessionEndsAt > 0) {
     return Math.max(0, Math.ceil((state.sessionEndsAt - now) / 1000));
   }
-  return state.pausedTimeLeft;
+  return Math.max(0, state.pausedTimeLeft);
 }
 
 // 0..1 progress through the current session.
@@ -65,6 +109,7 @@ export function advanceSession(state: PomodoroState): PomodoroState {
   const nextDuration = nextMode === "focus" ? state.workTime : state.restTime;
   return {
     ...cloneState(state),
+    active: true,
     mode: nextMode,
     running: true,
     sessionEndsAt: Date.now() + nextDuration * 1000,
@@ -130,11 +175,13 @@ export function resetSession(state: PomodoroState): PomodoroState {
 }
 
 export function setWorkTime(state: PomodoroState, seconds: number): PomodoroState {
-  return { ...cloneState(state), workTime: Math.max(1, seconds) };
+  if (!Number.isFinite(seconds)) return state;
+  return { ...cloneState(state), workTime: Math.max(1, Math.round(seconds)) };
 }
 
 export function setRestTime(state: PomodoroState, seconds: number): PomodoroState {
-  return { ...cloneState(state), restTime: Math.max(1, seconds) };
+  if (!Number.isFinite(seconds)) return state;
+  return { ...cloneState(state), restTime: Math.max(1, Math.round(seconds)) };
 }
 
 // ---------------------------------------------------------------
@@ -147,13 +194,13 @@ export async function loadPomodoro(): Promise<PomodoroState> {
       const stored = await browser.storage.local.get(POMODORO_STORAGE_KEY);
       const raw = stored[POMODORO_STORAGE_KEY];
       if (raw && typeof raw === "object") {
-        return { ...INACTIVE_POMODORO, ...(raw as PomodoroState) };
+        return normalizePomodoro(raw);
       }
     }
   } catch {
     // ignored
   }
-  return INACTIVE_POMODORO;
+  return { ...INACTIVE_POMODORO };
 }
 
 export async function savePomodoro(state: PomodoroState): Promise<void> {
@@ -174,7 +221,7 @@ export function onPomodoroChange(cb: (state: PomodoroState) => void): () => void
     if ((!areaName || areaName === "local") && changes[POMODORO_STORAGE_KEY]?.newValue) {
       const raw = changes[POMODORO_STORAGE_KEY].newValue;
       if (raw && typeof raw === "object") {
-        cb({ ...INACTIVE_POMODORO, ...(raw as PomodoroState) });
+        cb(normalizePomodoro(raw));
       }
     }
   };

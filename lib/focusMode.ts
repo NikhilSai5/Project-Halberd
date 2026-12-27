@@ -29,12 +29,46 @@ export function cloneState(state: FocusModeState): FocusModeState {
   return { ...state };
 }
 
+function normalizeFocusMode(raw: unknown): FocusModeState {
+  if (!raw || typeof raw !== "object") return { ...INACTIVE_FOCUS_MODE };
+  const input = raw as Partial<FocusModeState>;
+  const duration =
+    typeof input.duration === "number" && Number.isFinite(input.duration) && input.duration >= 1
+      ? Math.round(input.duration)
+      : DEFAULT_FOCUS_TIME;
+  const sessionEndsAt =
+    typeof input.sessionEndsAt === "number" && Number.isFinite(input.sessionEndsAt) && input.sessionEndsAt > 0
+      ? input.sessionEndsAt
+      : 0;
+  const pausedTimeLeft =
+    typeof input.pausedTimeLeft === "number" && Number.isFinite(input.pausedTimeLeft) && input.pausedTimeLeft >= 0
+      ? Math.round(input.pausedTimeLeft)
+      : duration;
+  return {
+    active: Boolean(input.active),
+    running: Boolean(input.running) && sessionEndsAt > 0,
+    duration,
+    sessionEndsAt: input.running ? sessionEndsAt : 0,
+    pausedTimeLeft,
+  };
+}
+
+export function areFocusModesEqual(a: FocusModeState, b: FocusModeState): boolean {
+  return (
+    a.active === b.active &&
+    a.running === b.running &&
+    a.duration === b.duration &&
+    a.sessionEndsAt === b.sessionEndsAt &&
+    a.pausedTimeLeft === b.pausedTimeLeft
+  );
+}
+
 // Seconds remaining in the current session at the given time.
 export function getTimeLeft(state: FocusModeState, now = Date.now()): number {
   if (state.running && state.sessionEndsAt > 0) {
     return Math.max(0, Math.ceil((state.sessionEndsAt - now) / 1000));
   }
-  return state.pausedTimeLeft;
+  return Math.max(0, state.pausedTimeLeft);
 }
 
 // 0..1 progress through the current session.
@@ -114,9 +148,10 @@ export function completeSession(state: FocusModeState): FocusModeState {
 }
 
 export function setDuration(state: FocusModeState, seconds: number): FocusModeState {
+  if (!Number.isFinite(seconds)) return state;
   return {
     ...cloneState(state),
-    duration: Math.max(1, seconds),
+    duration: Math.max(1, Math.round(seconds)),
   };
 }
 
@@ -130,13 +165,13 @@ export async function loadFocusMode(): Promise<FocusModeState> {
       const stored = await browser.storage.local.get(FOCUS_MODE_STORAGE_KEY);
       const raw = stored[FOCUS_MODE_STORAGE_KEY];
       if (raw && typeof raw === "object") {
-        return { ...INACTIVE_FOCUS_MODE, ...(raw as FocusModeState) };
+        return normalizeFocusMode(raw);
       }
     }
   } catch {
     // ignored
   }
-  return INACTIVE_FOCUS_MODE;
+  return { ...INACTIVE_FOCUS_MODE };
 }
 
 export async function saveFocusMode(state: FocusModeState): Promise<void> {
@@ -157,7 +192,7 @@ export function onFocusModeChange(cb: (state: FocusModeState) => void): () => vo
     if ((!areaName || areaName === "local") && changes[FOCUS_MODE_STORAGE_KEY]?.newValue) {
       const raw = changes[FOCUS_MODE_STORAGE_KEY].newValue;
       if (raw && typeof raw === "object") {
-        cb({ ...INACTIVE_FOCUS_MODE, ...(raw as FocusModeState) });
+        cb(normalizeFocusMode(raw));
       }
     }
   };

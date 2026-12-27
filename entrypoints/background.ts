@@ -225,12 +225,25 @@ async function handleTabUpdated(tabId: number, changeInfo: { url?: string; title
 }
 
 export default defineBackground(() => {
-  browser.runtime.onMessage.addListener((message: { type?: string; authUrl?: string }) => {
-    if (message.type !== 'halberd-google-auth' || !message.authUrl) return undefined;
-    return browser.identity.launchWebAuthFlow({
+  browser.runtime.onMessage.addListener((
+    message: { type?: string; authUrl?: string },
+    _sender,
+    sendResponse: (response: { url?: string; error?: string }) => void,
+  ) => {
+    if (message.type !== 'halberd-google-auth' || !message.authUrl) return false;
+    browser.identity.launchWebAuthFlow({
       interactive: true,
       url: message.authUrl,
-    });
+    }).then(
+      (url) => {
+        if (url) sendResponse({ url });
+        else sendResponse({ error: 'Google sign-in did not return a callback URL.' });
+      },
+      (error: unknown) => {
+        sendResponse({ error: error instanceof Error ? error.message : String(error) });
+      },
+    );
+    return true;
   });
 
   void initializeActiveTab();
